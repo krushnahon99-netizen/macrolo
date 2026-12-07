@@ -54,7 +54,39 @@ class FloatingBar(private val context: Context) {
             setPadding(0, 0, px(6), 0)
         }
         bar.addView(label)
-        val chipPadding = if (actions.size > 4) px(9) else px(12)
+        addActions(bar, actions)
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or if (alignEnd) Gravity.END else Gravity.START
+            x = px(12)
+            y = px(96)
+        }
+        enableDragging(bar, params, alignEnd)
+        windowManager.addView(bar, params)
+        root = bar
+        rootParams = params
+        statusView = label
+    }
+
+    /** Swaps the bar's buttons in place, keeping wherever the user dragged it. */
+    fun setActions(actions: List<Pair<String, () -> Unit>>) {
+        val bar = root as? LinearLayout ?: return
+        while (bar.childCount > 2) bar.removeViewAt(bar.childCount - 1)
+        addActions(bar, actions)
+    }
+
+    private fun addActions(bar: LinearLayout, actions: List<Pair<String, () -> Unit>>) {
+        val chipPadding = when {
+            actions.size > 5 -> px(7)
+            actions.size > 4 -> px(9)
+            else -> px(12)
+        }
         actions.forEach { (name, action) ->
             bar.addView(TextView(context).apply {
                 text = name
@@ -74,23 +106,6 @@ class FloatingBar(private val context: Context) {
                 setOnClickListener { action() }
             })
         }
-
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.TOP or if (alignEnd) Gravity.END else Gravity.START
-            x = px(12)
-            y = px(96)
-        }
-        enableDragging(bar, params, alignEnd)
-        windowManager.addView(bar, params)
-        root = bar
-        rootParams = params
-        statusView = label
     }
 
     fun setStatus(status: String) {

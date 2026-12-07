@@ -6,7 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-enum class StepType { LAUNCH_APP, CLICK, LONG_CLICK, SET_TEXT, ENTER, SCROLL, BACK, HOME, RECENTS, WAIT }
+enum class StepType { LAUNCH_APP, CLICK, LONG_CLICK, SET_TEXT, ENTER, SCROLL, BACK, HOME, RECENTS, WAIT, COPY, PASTE }
 
 data class Step(
     val type: StepType,
@@ -59,6 +59,8 @@ data class Step(
             StepType.HOME -> "Go to Home screen"
             StepType.RECENTS -> "Open recent apps"
             StepType.WAIT -> "Wait ${delayMs / 1000}s"
+            StepType.COPY -> "Copy text" + if (input.isNotEmpty()) " (was \"${input.take(30)}\")" else ""
+            StepType.PASTE -> "Paste clipboard" + if (desc.isNotEmpty()) " into \"${desc.take(30)}\"" else ""
         }
     }
 

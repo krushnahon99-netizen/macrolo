@@ -2,6 +2,8 @@ package com.stepreplay.app
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.PointF
@@ -40,6 +42,7 @@ class MacroService : AccessibilityService() {
         private const val FIND_TIMEOUT_MS = 8000L
         private const val POLL_MS = 300L
         private const val SCROLL_BURST_MS = 700L
+        private const val GOOGLE_APP = "com.google.android.googlequicksearchbox"
     }
 
     var mode = Mode.IDLE
@@ -56,6 +59,7 @@ class MacroService : AccessibilityService() {
     private var ignoredPkgs = emptySet<String>()
     private var warnedPassword = false
     private var ignoreClicksUntil = 0L
+    private var ignoreTextUntil = 0L
     private var player: Player? = null
 
     override fun onServiceConnected() {
@@ -105,14 +109,93 @@ class MacroService : AccessibilityService() {
         mode = Mode.RECORDING
         performGlobalAction(GLOBAL_ACTION_HOME)
         lastStepTime = SystemClock.uptimeMillis()
-        bar.show(getColor(R.color.record), recordingStatus(), alignEnd = false, actions = listOf(
-            "Back" to { performGlobalAction(GLOBAL_ACTION_BACK); addStep(Step(StepType.BACK)) },
-            "Enter" to { recordEnter() },
-            "Wait" to { addWait() },
-            "Tap" to { startTapCapture() },
-            "Stop" to { stopRecording() },
-        ))
+        bar.show(getColor(R.color.record), recordingStatus(), alignEnd = false, actions = recordActions())
         notifyListeners()
+    }
+
+    private fun recordActions(): List<Pair<String, () -> Unit>> = listOf(
+        "Back" to { performGlobalAction(GLOBAL_ACTION_BACK); addStep(Step(StepType.BACK)) },
+        "Enter" to { recordEnter() },
+        "Wait" to { addWait() },
+        "Tap" to { startTapCapture() },
+        "Clip" to { showClipActions() },
+        "Stop" to { stopRecording() },
+    )
+
+    private fun showClipActions() {
+        bar.setActions(listOf(
+            "Copy" to { startClipCapture(copy = true) },
+            "Paste" to { startClipCapture(copy = false) },
+            "Cancel" to { bar.setActions(recordActions()) },
+        ))
+    }
+
+    private fun startClipCapture(copy: Boolean) {
+        bar.setActions(recordActions())
+        val hint = if (copy) "Tap the text you want to copy" else "Tap the text box to paste into"
+        bar.showTapCatcher(hint) { x, y ->
+            handler.postDelayed({ if (copy) recordCopyAt(x, y) else recordPasteAt(x, y) }, 150)
+        }
+    }
+
+    private fun recordCopyAt(x: Float, y: Float) {
+        if (mode != Mode.RECORDING) return
+        val node = nodeAt(x.toInt(), y.toInt())
+        val pkg = node?.packageName?.toString().orEmpty()
+        val value = node?.let(::visibleText).orEmpty()
+        if (node == null || pkg in ignoredPkgs || value.isEmpty()) {
+            toast("No text was found there. Try tapping right on the words.")
+            return
+        }
+        setClipboard(value)
+        addStep(describeNode(StepType.COPY, pkg, node).copy(text = "", desc = "", input = value.take(200)))
+        toast("Copied: ${value.take(40)}")
+    }
+
+    private fun recordPasteAt(x: Float, y: Float) {
+        if (mode != Mode.RECORDING) return
+        val field = nodeAt(x.toInt(), y.toInt())?.let(::editableNear)
+        val pkg = field?.packageName?.toString().orEmpty()
+        if (field == null || pkg in ignoredPkgs) {
+            toast("That is not a text box. Tap the box you want to paste into.")
+            return
+        }
+        // The paste changes the box's text; that change must not also be recorded as typing.
+        ignoreTextUntil = SystemClock.uptimeMillis() + 1500
+        field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        if (!field.performAction(AccessibilityNodeInfo.ACTION_PASTE)) toast("This app did not accept the paste")
+        addStep(describeNode(StepType.PASTE, pkg, field).copy(text = ""))
+    }
+
+    /** The words shown by a node, looking into its children when it has none of its own. */
+    private fun visibleText(node: AccessibilityNodeInfo): String {
+        val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
+        val own = if (showingHint) "" else node.text?.toString().orEmpty().trim()
+        if (own.isNotEmpty()) return own
+        if (!node.isEditable) {
+            val child = firstChildText(node, 0)
+            if (child.isNotEmpty()) return child
+        }
+        return node.contentDescription?.toString().orEmpty().trim()
+    }
+
+    /** The text box at or around a node: itself, one inside it, or the box that contains it. */
+    private fun editableNear(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        if (node.isEditable) return node
+        collect(node, limit = 200) { it.isEditable }.firstOrNull()?.let { return it }
+        var parent = node.parent
+        var depth = 0
+        while (parent != null && depth < 4) {
+            if (parent.isEditable) return parent
+            parent = parent.parent
+            depth++
+        }
+        return null
+    }
+
+    private fun setClipboard(value: String) {
+        getSystemService(ClipboardManager::class.java)
+            ?.setPrimaryClip(ClipData.newPlainText("Replay", value))
     }
 
     fun stopRecording() {
@@ -345,6 +428,7 @@ class MacroService : AccessibilityService() {
     }
 
     private fun recordText(pkg: String, event: AccessibilityEvent) {
+        if (SystemClock.uptimeMillis() < ignoreTextUntil) return
         val node = event.source
         if (node?.isPassword == true || event.isPassword) {
             if (!warnedPassword) {
@@ -484,6 +568,50 @@ class MacroService : AccessibilityService() {
                 if (step.desc.isNotEmpty() && !labelEquals(node, step.desc)) score += 2000
                 score
             }
+    }
+
+    private fun mentionsSearch(value: String?) = value?.contains("search", ignoreCase = true) == true
+
+    /** A search bar near the top of the screen. A "Search" tab in the bottom navigation is a normal tap. */
+    private fun isSearchStep(step: Step): Boolean {
+        val inBottomNav = !step.bounds.isEmpty && step.bounds.top > screenRect().height() * 0.8f
+        if (inBottomNav) return false
+        return mentionsSearch(step.text) || mentionsSearch(step.desc) ||
+            mentionsSearch(step.viewId.substringAfter(":id/")) ||
+            step.className.contains("SearchView") || step.className.contains("EditText")
+    }
+
+    /** True once a text box is focused or showing, meaning a search screen has opened and typing can start. */
+    private fun textBoxReady(pkg: String): Boolean {
+        val roots = rootsFor("")
+        if (roots.any { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.isEditable == true }) return true
+        val scoped = roots.filter { pkg.isEmpty() || it.packageName?.toString() == pkg }
+        return scoped.any { root -> collect(root, limit = 1500) { it.isEditable && it.isVisibleToUser }.isNotEmpty() }
+    }
+
+    /** The search bar on the current screen, preferring the top of the screen over a bottom "Search" tab. */
+    private fun findSearchBar(pkg: String): AccessibilityNodeInfo? {
+        val screenHeight = screenRect().height()
+        return rootsFor(pkg).flatMap { root ->
+            collect(root) { node ->
+                node.isVisibleToUser && (labels(node).any(::mentionsSearch) ||
+                    mentionsSearch(node.viewIdResourceName?.substringAfter(":id/")))
+            }
+        }.minByOrNull { node ->
+            val r = Rect().also(node::getBoundsInScreen)
+            if (r.top > screenHeight * 0.75f) Int.MAX_VALUE else r.top
+        }
+    }
+
+    private fun canOpenGoogleSearch(pkg: String) =
+        (pkg == GOOGLE_APP || pkg in launcherPkgs) && packageManager.getLaunchIntentForPackage(GOOGLE_APP) != null
+
+    /** Opens the Google app's search screen with the keyboard up, the same screen its search bar leads to. */
+    private fun openGoogleSearch() {
+        val intent = Intent("android.search.action.GLOBAL_SEARCH")
+            .setPackage(GOOGLE_APP)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(intent) }
     }
 
     private fun findEditable(step: Step): AccessibilityNodeInfo? {
@@ -646,6 +774,58 @@ class MacroService : AccessibilityService() {
                 StepType.SET_TEXT -> type(step, deadline)
                 StepType.ENTER -> enter(step, deadline)
                 StepType.SCROLL -> scroll(step, deadline)
+                StepType.COPY -> copy(step, deadline)
+                StepType.PASTE -> paste(step, deadline)
+            }
+        }
+
+        private var lastCopied: String? = null
+
+        /** Copies whatever the element shows now, so a changing value (like a one-time code) is current. */
+        private fun copy(step: Step, deadline: Long) {
+            val node = findCopySource(step)
+            val value = node?.let(::visibleText).orEmpty()
+            when {
+                value.isNotEmpty() -> {
+                    setClipboard(value)
+                    lastCopied = value
+                    advance(true)
+                }
+                now() < deadline -> later(POLL_MS) { copy(step, deadline) }
+                else -> advance(false)
+            }
+        }
+
+        private fun findCopySource(step: Step): AccessibilityNodeInfo? {
+            if (step.viewId.isNotEmpty()) {
+                rootsFor(step.pkg).flatMap { it.findAccessibilityNodeInfosByViewId(step.viewId) }
+                    .filter { it.isVisibleToUser }
+                    .minByOrNull { distance(it, step.bounds) }
+                    ?.let { return it }
+            }
+            if (step.bounds.isEmpty) return null
+            return nodeAt(step.bounds.centerX(), step.bounds.centerY())
+                ?.takeIf { step.pkg.isEmpty() || it.window?.root?.packageName?.toString() == step.pkg }
+        }
+
+        private fun paste(step: Step, deadline: Long) {
+            val field = findEditable(step)
+            when {
+                field != null -> {
+                    field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    var ok = field.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    val fallback = lastCopied
+                    if (!ok && fallback != null) {
+                        // Some apps refuse the paste command; type what this task copied instead.
+                        val args = Bundle().apply {
+                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, fallback)
+                        }
+                        ok = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    }
+                    advance(ok)
+                }
+                now() < deadline -> later(POLL_MS) { paste(step, deadline) }
+                else -> advance(false)
             }
         }
 
@@ -685,13 +865,65 @@ class MacroService : AccessibilityService() {
                 return
             }
             val long = step.type == StepType.LONG_CLICK
+            val search = !long && isSearchStep(step)
+            // Search bars often have no stable label, so don't spend the full timeout looking before tapping.
+            val giveUpAt = if (search) minOf(deadline, deadline - FIND_TIMEOUT_MS + 3000) else deadline
             val node = if (step.hasIdentity) findTarget(step) else null
             when {
+                node != null && search -> openSearch(step, node)
                 node != null -> clickNode(node, long) { advance(true) }
-                step.hasIdentity && now() < deadline -> later(POLL_MS) { click(step, deadline, wentHome = true) }
+                step.hasIdentity && now() < giveUpAt -> later(POLL_MS) { click(step, deadline, wentHome = true) }
+                search -> openSearch(step, null)
                 step.bounds.isEmpty -> advance(false)
                 else -> tap(step.bounds.exactCenterX(), step.bounds.exactCenterY(), long) { ok ->
                     advance(ok && !step.hasIdentity)
+                }
+            }
+        }
+
+        /**
+         * Search bars like the one in the Google app are stand-ins: touching them opens the real search screen.
+         * Some ignore injected touches or the accessibility click, so try each way in turn until a text box is
+         * ready for typing.
+         */
+        private fun openSearch(step: Step, node: AccessibilityNodeInfo?) {
+            val point = node?.let(::tapPoint)
+                ?: step.bounds.takeIf { !it.isEmpty }?.let { PointF(it.exactCenterX(), it.exactCenterY()) }
+            val attempts = mutableListOf<(() -> Unit) -> Unit>()
+            if (point != null) attempts += { done -> tap(point.x, point.y, long = false) { done() } }
+            if (node != null) attempts += { done -> performClickAction(node, long = false); done() }
+            if (point != null) {
+                // A slightly longer press, a bit left of center, avoids the mic and camera icons on the bar.
+                val area = node?.let { n -> Rect().also { n.getBoundsInScreen(it) } } ?: step.bounds
+                val x = if (area.isEmpty) point.x else area.left + area.width() * 0.3f
+                attempts += { done ->
+                    val path = Path().apply { moveTo(x, point.y) }
+                    gesture(GestureDescription.StrokeDescription(path, 0, 180L)) { done() }
+                }
+            }
+            if (canOpenGoogleSearch(step.pkg)) attempts += { done -> openGoogleSearch(); done() }
+            tryAttempts(step.pkg, attempts, 0)
+        }
+
+        private fun tryAttempts(pkg: String, attempts: List<(() -> Unit) -> Unit>, i: Int) {
+            if (cancelled) return
+            if (i >= attempts.size) {
+                advance(false)
+                return
+            }
+            attempts[i] {
+                waitForTextBox(pkg, now() + 1500) { ready ->
+                    if (ready) advance(true) else tryAttempts(pkg, attempts, i + 1)
+                }
+            }
+        }
+
+        private fun waitForTextBox(pkg: String, until: Long, done: (Boolean) -> Unit) {
+            later(POLL_MS) {
+                when {
+                    textBoxReady(pkg) -> done(true)
+                    now() < until -> waitForTextBox(pkg, until, done)
+                    else -> done(false)
                 }
             }
         }
@@ -713,7 +945,7 @@ class MacroService : AccessibilityService() {
             }
         }
 
-        private fun type(step: Step, deadline: Long) {
+        private fun type(step: Step, deadline: Long, triedOpening: Boolean = false) {
             val node = findEditable(step)
             when {
                 node != null -> {
@@ -723,7 +955,19 @@ class MacroService : AccessibilityService() {
                     node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                     advance(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
                 }
-                now() < deadline -> later(POLL_MS) { type(step, deadline) }
+                // No text box yet, usually because the tap on a search bar was never recorded. Open it ourselves.
+                !triedOpening && now() > deadline - FIND_TIMEOUT_MS + 2500 -> {
+                    val bar = findSearchBar(step.pkg)
+                    when {
+                        bar != null -> clickNode(bar, long = false) { later(1200) { type(step, deadline + 3000, true) } }
+                        canOpenGoogleSearch(step.pkg) -> {
+                            openGoogleSearch()
+                            later(1500) { type(step, deadline + 3000, true) }
+                        }
+                        else -> later(POLL_MS) { type(step, deadline, true) }
+                    }
+                }
+                now() < deadline -> later(POLL_MS) { type(step, deadline, triedOpening) }
                 else -> advance(false)
             }
         }

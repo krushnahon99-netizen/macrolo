@@ -27,6 +27,17 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 - Use **⋮ > Repeat** to run a task several times in a row.
 - Use **⋮ > View and edit steps** to remove extra steps that were recorded by mistake.
 
+## Copy and paste
+
+- While recording, tap **Clip** on the floating bar, then **Copy** and tap the text you want (a code, an address, a price). When the task runs, Replay copies whatever that spot shows at that moment, so changing values like one-time codes stay current.
+- Tap **Clip > Paste**, then tap the text box to paste the clipboard into it. Replay pastes whatever is on the clipboard when the task runs.
+- Pasting with the keyboard or the long-press menu is recorded as typing the exact words, so use **Clip > Paste** when the text should change from run to run.
+
+## Search bars
+
+- Search bars like the one in the Google app only open the real search screen when touched. When a task taps one, Replay checks that a text box opened and, if not, tries again in other ways, including opening Google search directly.
+- If a task types into a search box but the tap that opened it was not recorded, Replay opens the search bar itself before typing.
+
 ## Back up and restore tasks
 
 - Tap **Backup** next to "Your tasks", then **Back up all tasks to a file**. Choose where to save it, like Downloads or Google Drive.
