@@ -16,6 +16,7 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
    - **Back**: use this instead of the back swipe gesture.
    - **Enter**: the keyboard's search/send/go key (Android 11+).
    - **Wait**: adds a 2 second pause. Tap it more than once for a longer pause.
+   - **Tap**: use this when tapping something doesn't increase the step count (some search bars do this). Press **Tap**, then touch the spot. Replay records it and performs the tap for you.
    - **Stop**: saves the task.
 4. Give the task a name.
 
@@ -29,7 +30,8 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 ## How it works
 
 - Taps are matched by the button's ID and label, not just its position. This means replay still works when a screen loads slowly or the layout moves a little. If no match is found within 8 seconds, Replay taps the original screen position instead.
-- Taps on the Home screen are turned into a direct **Open app** step, so it doesn't matter where the app icon is.
+- Taps are performed like a real finger touch, which works even on controls that ignore Android's accessibility "click" command, like Google's search bar.
+- Taps on Home screen app icons are turned into a direct **Open app** step, so it doesn't matter where the icon is. Taps on widgets, like the Google search bar, are kept as real taps on the Home screen.
 - Each run starts from the Home screen, and apps are opened fresh so every run begins in the same state.
 
 ## Limits

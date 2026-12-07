@@ -11,13 +11,27 @@ android {
         applicationId = "com.stepreplay.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+    }
+
+    // A fixed key kept in the repo so every new build installs as an update over the previous one.
+    signingConfigs {
+        create("replay") {
+            storeFile = file("replay.keystore")
+            storePassword = "replay-app"
+            keyAlias = "replay"
+            keyPassword = "replay-app"
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("replay")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("replay")
         }
     }
 

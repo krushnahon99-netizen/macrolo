@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
+import android.graphics.PointF
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
@@ -13,6 +14,8 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import java.text.DateFormat
@@ -52,6 +55,7 @@ class MacroService : AccessibilityService() {
     private var launcherPkgs = emptySet<String>()
     private var ignoredPkgs = emptySet<String>()
     private var warnedPassword = false
+    private var ignoreClicksUntil = 0L
     private var player: Player? = null
 
     override fun onServiceConnected() {
@@ -105,6 +109,7 @@ class MacroService : AccessibilityService() {
             "Back" to { performGlobalAction(GLOBAL_ACTION_BACK); addStep(Step(StepType.BACK)) },
             "Enter" to { recordEnter() },
             "Wait" to { addWait() },
+            "Tap" to { startTapCapture() },
             "Stop" to { stopRecording() },
         ))
         notifyListeners()
@@ -176,10 +181,65 @@ class MacroService : AccessibilityService() {
         addStep(Step(StepType.ENTER, pkg = focused.packageName?.toString().orEmpty()))
     }
 
+    /**
+     * Some controls (like Google's search bar) react to a finger touch but never report a click, so nothing
+     * gets recorded. "Tap" catches the next touch, records the element under it, then performs the real tap.
+     */
+    private fun startTapCapture() {
+        bar.showTapCatcher("Tap the spot you want to record") { x, y ->
+            // Give the catcher overlay time to disappear so the lookup and the tap reach the app underneath.
+            handler.postDelayed({ recordTapAt(x, y) }, 150)
+        }
+    }
+
+    private fun recordTapAt(x: Float, y: Float) {
+        if (mode != Mode.RECORDING) return
+        val node = nodeAt(x.toInt(), y.toInt())
+        val pkg = node?.packageName?.toString().orEmpty()
+        if (node != null && pkg.isNotEmpty() && pkg !in ignoredPkgs) {
+            addStep(describeNode(StepType.CLICK, pkg, node))
+        } else {
+            toast("Nothing tappable was found there")
+        }
+        ignoreClicksUntil = SystemClock.uptimeMillis() + 1000
+        tap(x, y, long = false) { }
+    }
+
+    private fun nodeAt(x: Int, y: Int): AccessibilityNodeInfo? {
+        val bounds = Rect()
+        val window = windows
+            .sortedByDescending { it.layer }
+            .firstOrNull { w ->
+                w.getBoundsInScreen(bounds)
+                val rootPkg = w.root?.packageName?.toString()
+                w.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                    bounds.contains(x, y) && rootPkg != null && rootPkg != packageName
+            } ?: return null
+        val root = window.root ?: return null
+        var best: AccessibilityNodeInfo? = null
+        var bestArea = Long.MAX_VALUE
+        collect(root) { node ->
+            node.getBoundsInScreen(bounds)
+            if (node.isVisibleToUser && bounds.contains(x, y)) {
+                val area = bounds.width().toLong() * bounds.height()
+                if (area <= bestArea) {
+                    best = node
+                    bestArea = area
+                }
+            }
+            false
+        }
+        return best
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         if (mode != Mode.RECORDING) return
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName) return
+        val isClick = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
+            event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED
+        // The "Tap" button already recorded this touch; skip the click event its replayed tap produces.
+        if (isClick && SystemClock.uptimeMillis() < ignoreClicksUntil) return
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> onWindowChanged(pkg)
             AccessibilityEvent.TYPE_VIEW_CLICKED ->
@@ -200,6 +260,12 @@ class MacroService : AccessibilityService() {
         if (pkg in launcherPkgs) return
 
         if (previous.isEmpty() || previous in launcherPkgs) {
+            val lastHomeTap = recorded.lastOrNull()?.takeIf { it.pkg in launcherPkgs }
+            if (lastHomeTap != null && !looksLikeAppIcon(lastHomeTap, pkg)) {
+                // A home screen widget (like the Google search bar) opens a specific screen, not the app's main
+                // page, so keep the real tap instead of turning it into "open app".
+                return
+            }
             // Launcher taps (icons, folders, app drawer) depend on the home layout, so replace them
             // with a direct "open app" step that works regardless of where the icon is.
             while (recorded.isNotEmpty() && recorded.last().pkg in launcherPkgs) {
@@ -214,20 +280,50 @@ class MacroService : AccessibilityService() {
         if (!causedByAction) addStep(Step(StepType.LAUNCH_APP, pkg = pkg, fresh = false))
     }
 
-    private fun describe(type: StepType, pkg: String, event: AccessibilityEvent): Step {
-        val node = event.source
+    private fun looksLikeAppIcon(step: Step, openedPkg: String): Boolean {
+        val idOwner = step.viewId.substringBefore(":id/", "")
+        if (idOwner.isNotEmpty() && idOwner !in launcherPkgs) return false
+        val names = listOf(step.text, step.desc).map { it.trim() }.filter { it.isNotEmpty() }
+        if (names.isEmpty()) return true
+        if (names.any { it.contains("search", ignoreCase = true) }) return false
+        val appName = appLabel(this, openedPkg).trim()
+        return names.any {
+            it.equals(appName, ignoreCase = true) ||
+                it.contains(appName, ignoreCase = true) ||
+                appName.contains(it, ignoreCase = true)
+        }
+    }
+
+    private fun describe(type: StepType, pkg: String, event: AccessibilityEvent): Step = describeNode(
+        type,
+        pkg,
+        event.source,
+        fallbackText = event.text.joinToString(" ").trim(),
+        fallbackDesc = event.contentDescription?.toString().orEmpty(),
+    )
+
+    private fun describeNode(
+        type: StepType,
+        pkg: String,
+        node: AccessibilityNodeInfo?,
+        fallbackText: String = "",
+        fallbackDesc: String = "",
+    ): Step {
         val bounds = Rect().also { node?.getBoundsInScreen(it) }
         val editable = node?.isEditable == true
         var text = if (editable) "" else node?.text?.toString().orEmpty()
-        if (text.isEmpty() && !editable) text = event.text.joinToString(" ").trim()
+        if (text.isEmpty() && !editable) text = fallbackText
         if (text.isEmpty() && node != null && !editable) text = firstChildText(node, 0)
-        var desc = (node?.contentDescription ?: event.contentDescription)?.toString().orEmpty()
+        var desc = node?.contentDescription?.toString() ?: fallbackDesc
         if (desc.isEmpty() && editable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             desc = node?.hintText?.toString().orEmpty()
         }
+        // Widgets report their own package even though they sit inside the launcher's window, so store the
+        // window's package: that is where replay has to look for the element.
+        val windowPkg = runCatching { node?.window?.root?.packageName?.toString() }.getOrNull()
         return Step(
             type = type,
-            pkg = pkg,
+            pkg = windowPkg?.takeIf { it.isNotEmpty() } ?: pkg,
             viewId = node?.viewIdResourceName.orEmpty(),
             text = text.take(200),
             desc = desc.take(200),
@@ -305,6 +401,7 @@ class MacroService : AccessibilityService() {
 
     fun play(macro: Macro) {
         if (mode != Mode.IDLE || macro.steps.isEmpty()) return
+        refreshPackageSets()
         mode = Mode.PLAYING
         player = Player(macro).also { it.start() }
         notifyListeners()
@@ -417,11 +514,41 @@ class MacroService : AccessibilityService() {
 
     private fun gesture(stroke: GestureDescription.StrokeDescription, done: (Boolean) -> Unit) {
         val description = GestureDescription.Builder().addStroke(stroke).build()
-        val accepted = dispatchGesture(description, object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) = done(true)
-            override fun onCancelled(gestureDescription: GestureDescription?) = done(false)
-        }, null)
-        if (!accepted) done(false)
+        // Injected touches hit our floating bar like real fingers do, so let them pass through it.
+        bar.setPassThrough(true)
+        handler.postDelayed({
+            val finish = { ok: Boolean ->
+                bar.setPassThrough(false)
+                done(ok)
+            }
+            val accepted = dispatchGesture(description, object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) = finish(true)
+                override fun onCancelled(gestureDescription: GestureDescription?) = finish(false)
+            }, null)
+            if (!accepted) finish(false)
+        }, 60)
+    }
+
+    private fun screenRect(): Rect {
+        val wm = getSystemService(WindowManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) return Rect(wm.currentWindowMetrics.bounds)
+        val metrics = resources.displayMetrics
+        return Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+    }
+
+    private fun tapPoint(node: AccessibilityNodeInfo): PointF? {
+        val r = Rect().also { node.getBoundsInScreen(it) }
+        if (!r.intersect(screenRect()) || r.isEmpty) return null
+        return PointF(r.exactCenterX(), r.exactCenterY())
+    }
+
+    private fun performClickAction(node: AccessibilityNodeInfo, long: Boolean): Boolean {
+        var target: AccessibilityNodeInfo? = node
+        while (target != null && !(if (long) target.isLongClickable else target.isClickable)) {
+            target = target.parent
+        }
+        val action = if (long) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+        return target?.performAction(action) == true
     }
 
     private fun tap(x: Float, y: Float, long: Boolean, done: (Boolean) -> Unit) {
@@ -550,12 +677,18 @@ class MacroService : AccessibilityService() {
             }
         }
 
-        private fun click(step: Step, deadline: Long) {
+        private fun click(step: Step, deadline: Long, wentHome: Boolean = false) {
+            // Home screen taps (widgets like the Google search bar) need the home screen to be showing.
+            if (step.pkg in launcherPkgs && !wentHome && rootsFor(step.pkg).isEmpty()) {
+                performGlobalAction(GLOBAL_ACTION_HOME)
+                later(900) { click(step, deadline + 900, wentHome = true) }
+                return
+            }
             val long = step.type == StepType.LONG_CLICK
             val node = if (step.hasIdentity) findTarget(step) else null
             when {
                 node != null -> clickNode(node, long) { advance(true) }
-                step.hasIdentity && now() < deadline -> later(POLL_MS) { click(step, deadline) }
+                step.hasIdentity && now() < deadline -> later(POLL_MS) { click(step, deadline, wentHome = true) }
                 step.bounds.isEmpty -> advance(false)
                 else -> tap(step.bounds.exactCenterX(), step.bounds.exactCenterY(), long) { ok ->
                     advance(ok && !step.hasIdentity)
@@ -563,18 +696,21 @@ class MacroService : AccessibilityService() {
             }
         }
 
+        /**
+         * Taps like a real finger first. Some controls (Google's search bar, for one) accept the accessibility
+         * "click" command and then do nothing, but always respond to a real touch.
+         */
         private fun clickNode(node: AccessibilityNodeInfo, long: Boolean, done: () -> Unit) {
-            var target: AccessibilityNodeInfo? = node
-            while (target != null && !(if (long) target.isLongClickable else target.isClickable)) {
-                target = target.parent
-            }
-            val action = if (long) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
-            if (target != null && target.performAction(action)) {
+            val point = tapPoint(node)
+            if (point == null) {
+                performClickAction(node, long)
                 done()
                 return
             }
-            val r = Rect().also { node.getBoundsInScreen(it) }
-            tap(r.exactCenterX(), r.exactCenterY(), long) { done() }
+            tap(point.x, point.y, long) { ok ->
+                if (!ok) performClickAction(node, long)
+                done()
+            }
         }
 
         private fun type(step: Step, deadline: Long) {
