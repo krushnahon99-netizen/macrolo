@@ -1,0 +1,44 @@
+# Replay: record your phone steps, replay them automatically
+
+Replay is an Android app (Android 8.0+) that watches what you do while recording, like opening apps, tapping, typing, scrolling, and pressing Back or Enter. It then repeats those steps on its own whenever you tap **Run**, tap a Home screen shortcut, or set it to repeat up to 100 times.
+
+## Install
+
+1. Copy `Replay.apk` to your phone and open it. Allow "Install unknown apps" when Android asks.
+2. Open Replay and tap **Open Accessibility settings**. Go to **Installed apps** (or **Downloaded apps**), choose **Replay**, and turn it on.
+   - If the switch is greyed out (Android 13+), open **Settings > Apps > Replay**, tap the **three-dot menu**, choose **Allow restricted settings**, and try again.
+
+## Record a task
+
+1. Tap **Record new task**. Your phone goes to the Home screen and a red floating bar appears.
+2. Do the task normally: open apps, tap, type, and scroll.
+3. Use the floating bar for things Android can't detect on its own:
+   - **Back**: use this instead of the back swipe gesture.
+   - **Enter**: the keyboard's search/send/go key (Android 11+).
+   - **Wait**: adds a 2 second pause. Tap it more than once for a longer pause.
+   - **Stop**: saves the task.
+4. Give the task a name.
+
+## Run a task
+
+- Tap **Run** next to a task. A blue bar shows progress. Tap **Stop** on the bar or press **Volume Down** to stop at any time.
+- Use **⋮ > Add to Home screen** to start a task with one tap.
+- Use **⋮ > Repeat** to run a task several times in a row.
+- Use **⋮ > View and edit steps** to remove extra steps that were recorded by mistake.
+
+## How it works
+
+- Taps are matched by the button's ID and label, not just its position. This means replay still works when a screen loads slowly or the layout moves a little. If no match is found within 8 seconds, Replay taps the original screen position instead.
+- Taps on the Home screen are turned into a direct **Open app** step, so it doesn't matter where the app icon is.
+- Each run starts from the Home screen, and apps are opened fresh so every run begins in the same state.
+
+## Limits
+
+- Password fields are never recorded. If a task needs a login, sign in once yourself and the app will usually stay signed in.
+- Games, maps, and other screens drawn with custom graphics have no buttons Android can read, so Replay falls back to tapping screen positions.
+- Notification shade and quick settings taps are not recorded.
+- Banking and other secure apps may block accessibility tools.
+
+## Build from source
+
+Open this folder in Android Studio (Hedgehog or newer) and press **Run**. You can also build from the command line with `./gradlew assembleDebug`, which needs JDK 17 and the Android SDK 34.

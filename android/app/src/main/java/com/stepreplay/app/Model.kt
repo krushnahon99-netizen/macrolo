@@ -1,0 +1,153 @@
+package com.stepreplay.app
+
+import android.content.Context
+import android.graphics.Rect
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+enum class StepType { LAUNCH_APP, CLICK, LONG_CLICK, SET_TEXT, ENTER, SCROLL, BACK, HOME, RECENTS, WAIT }
+
+data class Step(
+    val type: StepType,
+    val pkg: String = "",
+    val viewId: String = "",
+    val text: String = "",
+    val desc: String = "",
+    val className: String = "",
+    val bounds: Rect = Rect(),
+    val input: String = "",
+    val forward: Boolean = true,
+    val count: Int = 1,
+    val fresh: Boolean = true,
+    val delayMs: Long = 0L,
+) {
+    val hasIdentity: Boolean get() = viewId.isNotEmpty() || text.isNotEmpty() || desc.isNotEmpty()
+
+    fun sameTarget(other: Step): Boolean =
+        pkg == other.pkg && viewId == other.viewId && bounds == other.bounds
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("type", type.name)
+        .put("pkg", pkg)
+        .put("viewId", viewId)
+        .put("text", text)
+        .put("desc", desc)
+        .put("className", className)
+        .put("bounds", bounds.flattenToString())
+        .put("input", input)
+        .put("forward", forward)
+        .put("count", count)
+        .put("fresh", fresh)
+        .put("delayMs", delayMs)
+
+    fun label(context: Context): String {
+        val target = when {
+            text.isNotEmpty() -> "\"${text.take(40)}\""
+            desc.isNotEmpty() -> "\"${desc.take(40)}\""
+            viewId.isNotEmpty() -> viewId.substringAfter(":id/")
+            else -> "screen point (${bounds.centerX()}, ${bounds.centerY()})"
+        }
+        return when (type) {
+            StepType.LAUNCH_APP -> "Open ${appLabel(context, pkg)}"
+            StepType.CLICK -> "Tap $target"
+            StepType.LONG_CLICK -> "Long-press $target"
+            StepType.SET_TEXT -> "Type \"${input.take(40)}\""
+            StepType.ENTER -> "Press keyboard Enter"
+            StepType.SCROLL -> "Scroll ${if (forward) "forward" else "back"}" + if (count > 1) " x$count" else ""
+            StepType.BACK -> "Press Back"
+            StepType.HOME -> "Go to Home screen"
+            StepType.RECENTS -> "Open recent apps"
+            StepType.WAIT -> "Wait ${delayMs / 1000}s"
+        }
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject) = Step(
+            type = StepType.valueOf(o.getString("type")),
+            pkg = o.optString("pkg"),
+            viewId = o.optString("viewId"),
+            text = o.optString("text"),
+            desc = o.optString("desc"),
+            className = o.optString("className"),
+            bounds = Rect.unflattenFromString(o.optString("bounds")) ?: Rect(),
+            input = o.optString("input"),
+            forward = o.optBoolean("forward", true),
+            count = o.optInt("count", 1),
+            fresh = o.optBoolean("fresh", true),
+            delayMs = o.optLong("delayMs", 0L),
+        )
+    }
+}
+
+data class Macro(
+    val id: String,
+    var name: String,
+    val steps: MutableList<Step>,
+    var repeat: Int = 1,
+    val createdAt: Long = System.currentTimeMillis(),
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("name", name)
+        .put("repeat", repeat)
+        .put("createdAt", createdAt)
+        .put("steps", JSONArray().also { arr -> steps.forEach { arr.put(it.toJson()) } })
+
+    companion object {
+        fun fromJson(o: JSONObject): Macro {
+            val arr = o.optJSONArray("steps") ?: JSONArray()
+            return Macro(
+                id = o.getString("id"),
+                name = o.optString("name", "Task"),
+                steps = MutableList(arr.length()) { Step.fromJson(arr.getJSONObject(it)) },
+                repeat = o.optInt("repeat", 1),
+                createdAt = o.optLong("createdAt", System.currentTimeMillis()),
+            )
+        }
+    }
+}
+
+fun appLabel(context: Context, pkg: String): String = try {
+    val pm = context.packageManager
+    pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+} catch (e: Exception) {
+    pkg
+}
+
+object MacroStore {
+    private const val FILE_NAME = "macros.json"
+
+    @Synchronized
+    fun load(context: Context): MutableList<Macro> {
+        val file = File(context.filesDir, FILE_NAME)
+        if (!file.exists()) return mutableListOf()
+        return try {
+            val arr = JSONArray(file.readText())
+            MutableList(arr.length()) { Macro.fromJson(arr.getJSONObject(it)) }
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    @Synchronized
+    fun saveAll(context: Context, macros: List<Macro>) {
+        val arr = JSONArray().also { a -> macros.forEach { a.put(it.toJson()) } }
+        val tmp = File(context.filesDir, "$FILE_NAME.tmp")
+        tmp.writeText(arr.toString())
+        tmp.renameTo(File(context.filesDir, FILE_NAME))
+    }
+
+    fun get(context: Context, id: String): Macro? = load(context).firstOrNull { it.id == id }
+
+    fun upsert(context: Context, macro: Macro) {
+        val all = load(context)
+        val index = all.indexOfFirst { it.id == macro.id }
+        if (index >= 0) all[index] = macro else all.add(0, macro)
+        saveAll(context, all)
+    }
+
+    fun delete(context: Context, id: String) {
+        saveAll(context, load(context).filterNot { it.id == id })
+    }
+}
