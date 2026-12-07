@@ -12,4 +12,5 @@
     <string name="empty">No tasks yet. Tap Record, do your steps, then tap Stop on the floating bar.</string>
     <string name="run">Run</string>
     <string name="more_options">More options</string>
+    <string name="backup">Backup</string>
 </resources>

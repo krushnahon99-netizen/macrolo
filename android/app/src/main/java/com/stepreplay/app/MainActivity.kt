@@ -1,6 +1,7 @@
 package com.stepreplay.app
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
@@ -10,6 +11,7 @@ import android.widget.FrameLayout
 import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
@@ -18,6 +20,9 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -33,6 +38,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var adapter: MacroAdapter
 
     private val serviceListener: () -> Unit = { runOnUiThread { refresh() } }
+
+    private val saveBackup = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        uri?.let(::writeBackup)
+    }
+
+    private val openBackup = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(::readBackup)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,6 +63,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<MaterialButton>(R.id.statusButton).setOnClickListener { openAccessibilitySettings() }
+        findViewById<MaterialButton>(R.id.backupButton).setOnClickListener { showBackupMenu(it) }
         recordButton.setOnClickListener {
             val service = MacroService.instance
             if (service == null) openAccessibilitySettings() else service.startRecording()
@@ -104,6 +118,49 @@ class MainActivity : AppCompatActivity() {
             service.mode != MacroService.Mode.IDLE -> toast("Another task is running")
             else -> service.play(macro)
         }
+    }
+
+    private fun showBackupMenu(anchor: View) {
+        PopupMenu(this, anchor).apply {
+            menu.add(0, 1, 0, "Back up all tasks to a file")
+            menu.add(0, 2, 1, "Restore tasks from a file")
+            setOnMenuItemClickListener { item ->
+                when (item.itemId) {
+                    1 -> startBackup()
+                    2 -> openBackup.launch(arrayOf("application/json", "application/octet-stream", "text/plain"))
+                }
+                true
+            }
+        }.show()
+    }
+
+    private fun startBackup() {
+        if (MacroStore.load(this).isEmpty()) {
+            toast("There are no tasks to back up yet")
+            return
+        }
+        val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        saveBackup.launch("replay-tasks-$date.json")
+    }
+
+    private fun writeBackup(uri: Uri) {
+        val count = MacroStore.load(this).size
+        val ok = runCatching {
+            contentResolver.openOutputStream(uri, "wt")!!.bufferedWriter().use { it.write(MacroStore.exportBackup(this)) }
+        }.isSuccess
+        toast(if (ok) "Backed up $count task(s)" else "Could not save the backup file")
+    }
+
+    private fun readBackup(uri: Uri) {
+        val result = runCatching {
+            val text = contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
+            MacroStore.importBackup(this, text)
+        }
+        result.onSuccess { count ->
+            refresh()
+            toast(if (count == 0) "The backup has no tasks" else "Restored $count task(s)")
+        }
+        result.onFailure { toast("This file is not a Replay backup") }
     }
 
     private fun showMenu(macro: Macro, anchor: View) {

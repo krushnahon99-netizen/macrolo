@@ -150,4 +150,40 @@ object MacroStore {
     fun delete(context: Context, id: String) {
         saveAll(context, load(context).filterNot { it.id == id })
     }
+
+    fun exportBackup(context: Context): String {
+        val macros = JSONArray().also { a -> load(context).forEach { a.put(it.toJson()) } }
+        return JSONObject()
+            .put("app", "replay")
+            .put("version", 1)
+            .put("exportedAt", System.currentTimeMillis())
+            .put("macros", macros)
+            .toString(2)
+    }
+
+    /**
+     * Adds the tasks from a backup file. A task that already exists (same ID) is replaced by the backup copy.
+     * Returns how many tasks were restored, or throws if the file is not a Replay backup.
+     */
+    fun importBackup(context: Context, content: String): Int {
+        val trimmed = content.trim()
+        val arr = if (trimmed.startsWith("[")) {
+            JSONArray(trimmed)
+        } else {
+            val root = JSONObject(trimmed)
+            require(root.optString("app") == "replay") { "Not a Replay backup" }
+            root.getJSONArray("macros")
+        }
+        val restored = (0 until arr.length()).mapNotNull { i ->
+            runCatching { Macro.fromJson(arr.getJSONObject(i)) }.getOrNull()
+        }
+        require(restored.isNotEmpty() || arr.length() == 0) { "No tasks could be read" }
+        val all = load(context)
+        restored.forEach { macro ->
+            val index = all.indexOfFirst { it.id == macro.id }
+            if (index >= 0) all[index] = macro else all.add(macro)
+        }
+        saveAll(context, all)
+        return restored.size
+    }
 }

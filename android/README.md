@@ -27,6 +27,12 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 - Use **⋮ > Repeat** to run a task several times in a row.
 - Use **⋮ > View and edit steps** to remove extra steps that were recorded by mistake.
 
+## Back up and restore tasks
+
+- Tap **Backup** next to "Your tasks", then **Back up all tasks to a file**. Choose where to save it, like Downloads or Google Drive.
+- To get your tasks back (for example after reinstalling Replay or on a new phone), tap **Backup > Restore tasks from a file** and pick the backup. Restored tasks are added to your list, and a task that already exists is replaced by its backup copy.
+- Home screen shortcuts are not part of the backup. Add them again from **⋮ > Add to Home screen**.
+
 ## How it works
 
 - Taps are matched by the button's ID and label, not just its position. This means replay still works when a screen loads slowly or the layout moves a little. If no match is found within 8 seconds, Replay taps the original screen position instead.
