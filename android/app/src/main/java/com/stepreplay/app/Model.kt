@@ -144,11 +144,14 @@ data class Macro(
     val steps: MutableList<Step>,
     var repeat: Int = 1,
     val createdAt: Long = System.currentTimeMillis(),
+    /** How fast steps follow each other: 1 to 6 times the recorded pace, or [Speed.MAX]. */
+    var speed: Int = 1,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("name", name)
         .put("repeat", repeat)
+        .put("speed", speed)
         .put("createdAt", createdAt)
         .put("steps", JSONArray().also { arr -> steps.forEach { arr.put(it.toJson()) } })
 
@@ -161,9 +164,19 @@ data class Macro(
                 steps = MutableList(arr.length()) { Step.fromJson(arr.getJSONObject(it)) },
                 repeat = o.optInt("repeat", 1),
                 createdAt = o.optLong("createdAt", System.currentTimeMillis()),
+                speed = o.optInt("speed", 1).takeIf { it in Speed.CHOICES } ?: 1,
             )
         }
     }
+}
+
+object Speed {
+    const val MAX = 0
+    val CHOICES = listOf(1, 2, 3, 4, 5, 6, MAX)
+
+    fun label(speed: Int) = if (speed == MAX) "Max" else "${speed}x"
+
+    fun next(speed: Int): Int = CHOICES[(CHOICES.indexOf(speed).coerceAtLeast(0) + 1) % CHOICES.size]
 }
 
 fun appLabel(context: Context, pkg: String): String = try {

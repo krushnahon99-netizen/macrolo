@@ -57,6 +57,7 @@ class MacroService : AccessibilityService() {
         private const val MAX_JUMP_MOVES = 400
         private const val JUMP_MOVE_MS = 150L
         private const val ENTER_CHECK_MS = 900L
+        private const val MIN_PAUSE_MS = 120L
         private val ENTER_KEY_LABELS = setOf("enter", "return", "search", "go", "done", "send", "next", "submit", "↵", "⏎")
         /** Where Chrome and Android WebViews (the Google app's results too) put the address a link points to. */
         private const val TARGET_URL_KEY = "AccessibilityNodeInfo.targetUrl"
@@ -1312,13 +1313,39 @@ class MacroService : AccessibilityService() {
         private var missed = 0
         private val total = macro.steps.size
         private val rounds = macro.repeat.coerceAtLeast(1)
+        private var speed = macro.speed
 
         fun start() {
-            bar.show(getColor(R.color.primary), status(), alignEnd = true, actions = listOf(
-                "Stop" to { stopPlayback() },
-            ))
+            bar.show(getColor(R.color.primary), status(), alignEnd = true, actions = playActions())
             beginRound()
         }
+
+        private fun playActions(): List<Pair<String, () -> Unit>> = listOf(
+            Speed.label(speed) to { changeSpeed() },
+            "Stop" to { stopPlayback() },
+        )
+
+        /** Each tap on the speed button moves to the next speed, kept for the next run of this task too. */
+        private fun changeSpeed() {
+            speed = Speed.next(speed)
+            bar.setActions(playActions())
+            MacroStore.get(this@MacroService, macro.id)?.let {
+                it.speed = speed
+                MacroStore.upsert(this@MacroService, it)
+            }
+            notifyListeners()
+        }
+
+        /**
+         * A pause shortened for the chosen speed. It never drops below [floor] (or the pause itself, if shorter), so a
+         * screen still has a moment to react; at maximum speed that floor is all that's left.
+         */
+        private fun paced(ms: Long, floor: Long = MIN_PAUSE_MS): Long {
+            val least = minOf(ms, floor)
+            return if (speed == Speed.MAX) least else maxOf(ms / speed, least)
+        }
+
+        private fun pollMs() = paced(POLL_MS, 100L)
 
         private fun status(): String {
             val base = "Step ${minOf(index + 1, total)}/$total"
@@ -1338,7 +1365,7 @@ class MacroService : AccessibilityService() {
         private fun beginRound() {
             index = 0
             performGlobalAction(GLOBAL_ACTION_HOME)
-            later(900) { next() }
+            later(paced(900, 400)) { next() }
         }
 
         private fun next() {
@@ -1357,7 +1384,8 @@ class MacroService : AccessibilityService() {
                 return
             }
             bar.setStatus(status())
-            val wait = if (step.type == StepType.WAIT) step.delayMs else step.delayMs.coerceIn(350L, 2500L)
+            // Waits added with the Wait button are kept as they are: they were asked for on purpose.
+            val wait = if (step.type == StepType.WAIT) step.delayMs else paced(step.delayMs.coerceIn(350L, 2500L))
             later(wait) { execute(step, now() + FIND_TIMEOUT_MS) }
         }
 
@@ -1430,7 +1458,7 @@ class MacroService : AccessibilityService() {
                     lastCopied = value
                     advance(true)
                 }
-                now() < deadline -> later(POLL_MS) { copy(step, deadline) }
+                now() < deadline -> later(pollMs()) { copy(step, deadline) }
                 else -> advance(false)
             }
         }
@@ -1463,7 +1491,7 @@ class MacroService : AccessibilityService() {
                     }
                     advance(ok)
                 }
-                now() < deadline -> later(POLL_MS) { paste(step, deadline) }
+                now() < deadline -> later(pollMs()) { paste(step, deadline) }
                 else -> advance(false)
             }
         }
@@ -1490,8 +1518,8 @@ class MacroService : AccessibilityService() {
 
         private fun waitForApp(pkg: String, deadline: Long) {
             when {
-                rootInActiveWindow?.packageName?.toString() == pkg -> later(800) { advance(true) }
-                now() < deadline -> later(POLL_MS) { waitForApp(pkg, deadline) }
+                rootInActiveWindow?.packageName?.toString() == pkg -> later(paced(800, 300)) { advance(true) }
+                now() < deadline -> later(pollMs()) { waitForApp(pkg, deadline) }
                 else -> advance(false)
             }
         }
@@ -1517,7 +1545,7 @@ class MacroService : AccessibilityService() {
                     }
                     appShowing && now() - stepStartedAt > 2500 -> jumped = true
                     now() < deadline -> {
-                        later(POLL_MS) { click(step, deadline, wentHome) }
+                        later(pollMs()) { click(step, deadline, wentHome) }
                         return
                     }
                 }
@@ -1538,7 +1566,7 @@ class MacroService : AccessibilityService() {
                 node != null && search -> openSearch(step, node)
                 node != null -> clickNode(node, long) { advance(true) }
                 step.hasIdentity && waiting && !search && shouldSeek(step) -> seek(step, deadline)
-                step.hasIdentity && waiting -> later(POLL_MS) { click(step, deadline, wentHome = true) }
+                step.hasIdentity && waiting -> later(pollMs()) { click(step, deadline, wentHome = true) }
                 // Tapping another result would open the wrong site, so go to the recorded address itself.
                 step.link.isNotEmpty() -> openLinkDirectly(step)
                 // Tapping the same-looking button on another card would open the wrong thing.
@@ -1607,7 +1635,7 @@ class MacroService : AccessibilityService() {
          */
         private fun shouldSeek(step: Step): Boolean =
             !seekDone && seeks < (if (seekSoon) MAX_FAST_SEEKS else MAX_SEEKS) && step.pkg !in launcherPkgs &&
-                now() - stepStartedAt > (if (seekSoon) 600L else SEEK_AFTER_MS) && rootsFor(step.pkg).isNotEmpty()
+                now() - stepStartedAt > (if (seekSoon) 600L else paced(SEEK_AFTER_MS, 600L)) && rootsFor(step.pkg).isNotEmpty()
 
         /**
          * Scrolls [list] straight to its start or end, without stopping to look on the way. New items appear there,
@@ -1642,23 +1670,23 @@ class MacroService : AccessibilityService() {
             val list = seekList(step)
             if (list == null) {
                 seekDone = true
-                later(POLL_MS) { click(step, deadline, wentHome = true) }
+                later(pollMs()) { click(step, deadline, wentHome = true) }
                 return
             }
             val action = if (seekForward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
             when {
                 list.performAction(action) -> {
                     seeks++
-                    val settle = if (seekSoon) FAST_SEEK_SETTLE_MS else SEEK_SETTLE_MS
+                    val settle = paced(if (seekSoon) FAST_SEEK_SETTLE_MS else SEEK_SETTLE_MS, 250L)
                     later(settle) { click(step, deadline + settle, wentHome = true) }
                 }
                 seekForward -> {
                     seekForward = false
-                    later(POLL_MS) { click(step, deadline, wentHome = true) }
+                    later(pollMs()) { click(step, deadline, wentHome = true) }
                 }
                 else -> {
                     seekDone = true
-                    later(POLL_MS) { click(step, deadline, wentHome = true) }
+                    later(pollMs()) { click(step, deadline, wentHome = true) }
                 }
             }
         }
@@ -1727,7 +1755,7 @@ class MacroService : AccessibilityService() {
             until: Long,
             done: (Boolean) -> Unit,
         ) {
-            later(POLL_MS) {
+            later(pollMs()) {
                 when {
                     textBoxReady(step.pkg, area) || standInGone(step, standIn, area) -> done(true)
                     now() < until -> waitForSearchOpen(step, standIn, area, until, done)
@@ -1786,10 +1814,10 @@ class MacroService : AccessibilityService() {
                             openGoogleSearch()
                             later(1500) { type(step, deadline + 3000, true) }
                         }
-                        else -> later(POLL_MS) { type(step, deadline, true) }
+                        else -> later(pollMs()) { type(step, deadline, true) }
                     }
                 }
-                now() < deadline -> later(POLL_MS) { type(step, deadline, triedOpening) }
+                now() < deadline -> later(pollMs()) { type(step, deadline, triedOpening) }
                 else -> advance(false)
             }
         }
@@ -1840,7 +1868,7 @@ class MacroService : AccessibilityService() {
             if (node == null) {
                 when {
                     keyboardShowing() && now() > deadline - FIND_TIMEOUT_MS + 1500 -> tapEnterKey()
-                    now() < deadline -> later(POLL_MS) { enter(step, deadline, raisedKeyboard) }
+                    now() < deadline -> later(pollMs()) { enter(step, deadline, raisedKeyboard) }
                     else -> advance(false)
                 }
                 return
@@ -1879,7 +1907,7 @@ class MacroService : AccessibilityService() {
             val giveUpAt = deadline - FIND_TIMEOUT_MS + 3000
             when {
                 node != null -> scrollNode(node, step, step.count)
-                now() < giveUpAt -> later(POLL_MS) { scroll(step, deadline) }
+                now() < giveUpAt -> later(pollMs()) { scroll(step, deadline) }
                 // Swiping a different list would only move the wrong thing, so skip the step instead.
                 rootsFor(step.pkg).isEmpty() || scrollables(step.pkg).isNotEmpty() -> advance(false)
                 // Screens with nothing Android can scroll (games, custom drawing) only respond to a real swipe.
@@ -1893,7 +1921,7 @@ class MacroService : AccessibilityService() {
                 return
             }
             val action = if (step.forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-            if (node.performAction(action)) later(500) { scrollNode(node, step, remaining - 1) }
+            if (node.performAction(action)) later(paced(500, 250)) { scrollNode(node, step, remaining - 1) }
             else swipeTimes(step, remaining)
         }
 
@@ -1902,7 +1930,7 @@ class MacroService : AccessibilityService() {
                 advance(true)
                 return
             }
-            swipe(step) { later(450) { swipeTimes(step, remaining - 1) } }
+            swipe(step) { later(paced(450, 250)) { swipeTimes(step, remaining - 1) } }
         }
     }
 }

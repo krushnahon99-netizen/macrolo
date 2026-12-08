@@ -25,6 +25,7 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 - Tap **Run** next to a task. A blue bar shows progress. Tap **Stop** on the bar or press **Volume Down** to stop at any time.
 - Use **⋮ > Add to Home screen** to start a task with one tap.
 - Use **⋮ > Repeat** to run a task several times in a row.
+- Use **⋮ > Speed** to run steps faster: 1x (as recorded) up to 6x, or **Maximum**. While a task runs, tap the speed button (like **2x**) on the blue bar to switch to the next speed; the task keeps it for next time. Pauses added with the **Wait** button stay as long as you set them. If steps start getting missed, an app is slower to load than the chosen speed, so pick a lower one.
 - Use **⋮ > View and edit steps** to remove extra steps that were recorded by mistake.
 
 ## Copy and paste

@@ -168,13 +168,15 @@ class MainActivity : AppCompatActivity() {
             menu.add(0, 1, 0, "Rename")
             menu.add(0, 2, 1, "View and edit steps")
             menu.add(0, 3, 2, "Repeat: ${macro.repeat}x")
-            menu.add(0, 4, 3, "Add to Home screen")
-            menu.add(0, 5, 4, "Delete")
+            menu.add(0, 6, 3, "Speed: ${Speed.label(macro.speed)}")
+            menu.add(0, 4, 4, "Add to Home screen")
+            menu.add(0, 5, 5, "Delete")
             setOnMenuItemClickListener { item ->
                 when (item.itemId) {
                     1 -> promptRename(macro, isNew = false)
                     2 -> showSteps(macro)
                     3 -> chooseRepeat(macro)
+                    6 -> chooseSpeed(macro)
                     4 -> pinShortcut(macro)
                     5 -> confirmDelete(macro)
                 }
@@ -241,6 +243,26 @@ class MainActivity : AppCompatActivity() {
             .setTitle("How many times should it run?")
             .setSingleChoiceItems(labels, selected) { dialog, which ->
                 macro.repeat = REPEAT_CHOICES[which]
+                MacroStore.upsert(this, macro)
+                refresh()
+                dialog.dismiss()
+            }
+            .show()
+    }
+
+    private fun chooseSpeed(macro: Macro) {
+        val labels = Speed.CHOICES.map { speed ->
+            when (speed) {
+                1 -> "1x (as recorded)"
+                Speed.MAX -> "Maximum (as fast as the phone allows)"
+                else -> Speed.label(speed)
+            }
+        }.toTypedArray()
+        val selected = Speed.CHOICES.indexOf(macro.speed).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("How fast should the steps run?")
+            .setSingleChoiceItems(labels, selected) { dialog, which ->
+                macro.speed = Speed.CHOICES[which]
                 MacroStore.upsert(this, macro)
                 refresh()
                 dialog.dismiss()

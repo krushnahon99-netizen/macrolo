@@ -40,6 +40,7 @@ class MacroAdapter(
         val parts = mutableListOf("${macro.steps.size} steps")
         if (apps.isNotEmpty()) parts += apps.joinToString(", ")
         if (macro.repeat > 1) parts += "runs ${macro.repeat}x"
+        if (macro.speed != 1) parts += "speed ${Speed.label(macro.speed)}"
 
         holder.name.text = macro.name
         holder.meta.text = parts.joinToString("  ·  ")
