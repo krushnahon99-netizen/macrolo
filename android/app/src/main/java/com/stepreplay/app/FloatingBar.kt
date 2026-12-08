@@ -3,6 +3,7 @@ package com.stepreplay.app
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
+import android.graphics.PointF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
@@ -13,6 +14,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import kotlin.math.hypot
 
 /** Small draggable control bar drawn above other apps while recording or playing. */
 class FloatingBar(private val context: Context) {
@@ -23,11 +25,19 @@ class FloatingBar(private val context: Context) {
     private var rootParams: WindowManager.LayoutParams? = null
     private var statusView: TextView? = null
     private var catcher: View? = null
+    private var capture: View? = null
+    private var captureParams: WindowManager.LayoutParams? = null
 
     private fun px(dp: Int) = (dp * density).toInt()
     private fun color(id: Int) = ContextCompat.getColor(context, id)
 
-    fun show(dotColor: Int, status: String, alignEnd: Boolean, actions: List<Pair<String, () -> Unit>>) {
+    fun show(
+        dotColor: Int,
+        status: String,
+        alignEnd: Boolean,
+        actions: List<Pair<String, () -> Unit>>,
+        active: Set<String> = emptySet(),
+    ) {
         hide()
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -54,7 +64,7 @@ class FloatingBar(private val context: Context) {
             setPadding(0, 0, px(6), 0)
         }
         bar.addView(label)
-        addActions(bar, actions)
+        addActions(bar, actions, active)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -74,14 +84,14 @@ class FloatingBar(private val context: Context) {
         statusView = label
     }
 
-    /** Swaps the bar's buttons in place, keeping wherever the user dragged it. */
-    fun setActions(actions: List<Pair<String, () -> Unit>>) {
+    /** Swaps the bar's buttons in place, keeping wherever the user dragged it. Buttons in [active] are highlighted. */
+    fun setActions(actions: List<Pair<String, () -> Unit>>, active: Set<String> = emptySet()) {
         val bar = root as? LinearLayout ?: return
         while (bar.childCount > 2) bar.removeViewAt(bar.childCount - 1)
-        addActions(bar, actions)
+        addActions(bar, actions, active)
     }
 
-    private fun addActions(bar: LinearLayout, actions: List<Pair<String, () -> Unit>>) {
+    private fun addActions(bar: LinearLayout, actions: List<Pair<String, () -> Unit>>, active: Set<String>) {
         val chipPadding = when {
             actions.size > 5 -> px(7)
             actions.size > 4 -> px(9)
@@ -96,7 +106,13 @@ class FloatingBar(private val context: Context) {
                 minHeight = px(36)
                 setPadding(chipPadding, px(6), chipPadding, px(6))
                 background = GradientDrawable().apply {
-                    setColor(if (name == "Stop") color(R.color.record) else color(R.color.chip))
+                    setColor(
+                        when {
+                            name == "Stop" -> color(R.color.record)
+                            name in active -> color(R.color.primary)
+                            else -> color(R.color.chip)
+                        },
+                    )
                     cornerRadius = px(18).toFloat()
                 }
                 layoutParams = LinearLayout.LayoutParams(
@@ -112,18 +128,99 @@ class FloatingBar(private val context: Context) {
         statusView?.text = status
     }
 
-    /** While true, touches (including injected taps) go straight through the bar to the app below. */
+    /** While true, touches (including injected taps) go straight through the bar and touch layer to the app below. */
     fun setPassThrough(enabled: Boolean) {
-        val view = root ?: return
-        val params = rootParams ?: return
-        val flags = if (enabled) {
-            params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        } else {
+        setTouchable(root, rootParams, !enabled)
+        setTouchable(capture, captureParams, !enabled)
+    }
+
+    private fun setTouchable(view: View?, params: WindowManager.LayoutParams?, touchable: Boolean) {
+        if (view == null || params == null) return
+        val flags = if (touchable) {
             params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         }
         if (flags == params.flags) return
         params.flags = flags
         runCatching { windowManager.updateViewLayout(view, params) }
+    }
+
+    val isCapturing: Boolean get() = capture != null
+
+    /**
+     * Covers the screen with a see-through layer that catches every touch and reports it once the finger lifts:
+     * the path it took (in screen pixels) and how long it lasted. The bar stays on top so its buttons keep working.
+     * A touch with a second finger is dropped.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    fun showTouchCapture(onTouch: (List<PointF>, Long) -> Unit) {
+        hideTouchCapture()
+        val points = mutableListOf<PointF>()
+        var downAt = 0L
+        val minStep = px(4).toFloat()
+        val layer = View(context)
+        layer.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    points.clear()
+                    points += PointF(event.rawX, event.rawY)
+                    downAt = event.eventTime
+                }
+                MotionEvent.ACTION_MOVE -> if (points.isNotEmpty()) {
+                    val last = points.last()
+                    if (hypot(event.rawX - last.x, event.rawY - last.y) >= minStep) {
+                        points += PointF(event.rawX, event.rawY)
+                    }
+                }
+                MotionEvent.ACTION_UP -> if (points.isNotEmpty()) {
+                    points += PointF(event.rawX, event.rawY)
+                    val path = points.toList()
+                    points.clear()
+                    onTouch(path, event.eventTime - downAt)
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> points.clear()
+            }
+            true
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+        windowManager.addView(layer, params)
+        capture = layer
+        captureParams = params
+        bringBarToFront()
+    }
+
+    /** Stops the touch layer at [bottom] (in screen pixels) so the keyboard below it is typed on directly. */
+    fun setCaptureBottom(bottom: Int?) {
+        val view = capture ?: return
+        val params = captureParams ?: return
+        val height = bottom?.coerceAtLeast(1) ?: WindowManager.LayoutParams.MATCH_PARENT
+        if (params.height == height) return
+        params.height = height
+        runCatching { windowManager.updateViewLayout(view, params) }
+    }
+
+    fun hideTouchCapture() {
+        capture?.let { runCatching { windowManager.removeView(it) } }
+        capture = null
+        captureParams = null
+    }
+
+    private fun bringBarToFront() {
+        val view = root ?: return
+        val params = rootParams ?: return
+        runCatching {
+            windowManager.removeViewImmediate(view)
+            windowManager.addView(view, params)
+        }
     }
 
     /** Covers the screen until the next touch, then reports where it happened (in screen pixels). */
@@ -178,6 +275,7 @@ class FloatingBar(private val context: Context) {
 
     fun hide() {
         hideTapCatcher()
+        hideTouchCapture()
         root?.let { runCatching { windowManager.removeView(it) } }
         root = null
         rootParams = null

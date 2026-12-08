@@ -11,12 +11,12 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 ## Record a task
 
 1. Tap **Record new task**. Your phone goes to the Home screen and a red floating bar appears.
-2. Do the task normally: open apps, tap, type, and scroll.
+2. Do the task normally: open apps, tap, type, and scroll. The step count on the bar goes up with each tap.
 3. Use the floating bar for things Android can't detect on its own:
    - **Back**: use this instead of the back swipe gesture.
    - **Enter**: the keyboard's search/send/go key (Android 11+).
    - **Wait**: adds a 2 second pause. Tap it more than once for a longer pause.
-   - **Tap**: use this when tapping something doesn't increase the step count (some search bars do this). Press **Tap**, then touch the spot. Replay records it and performs the tap for you.
+   - **Tap** (on by default, shown in blue): every tap is caught where you touch it, recorded, then passed on to the app. This records taps Android never reports, like Google search suggestions and search results. Swipes and scrolls are passed on too, a moment after you lift your finger. Turn it off only if an app needs drag, pinch, or drawing gestures.
    - **Stop**: saves the task.
 4. Give the task a name.
 
@@ -35,8 +35,13 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 
 ## Search bars
 
-- Search bars like the one in the Google app only open the real search screen when touched. When a task taps one, Replay checks that a text box opened and, if not, tries again in other ways, including opening Google search directly.
+- Search bars like the one in the Google app only open the real search screen when touched. When a task taps one, Replay checks that the search screen actually opened (the keyboard came up or a new text box appeared) and, if not, opens Google search directly or tries other ways to tap.
 - If a task types into a search box but the tap that opened it was not recorded, Replay opens the search bar itself before typing.
+
+## Links and in-app browsers
+
+- When an app opens a web page in its built-in browser (like Google search results opening a site), Replay records it as **Open link** with the page address. When the task runs, it opens that address directly instead of the browser's start page.
+- Only the address shown in the browser's address bar is saved. Some in-app browsers show just the site name, so a deep page may open at the site's home page.
 
 ## Back up and restore tasks
 
@@ -48,6 +53,7 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 
 - Taps are matched by the button's ID and label, not just its position. This means replay still works when a screen loads slowly or the layout moves a little. If no match is found within 8 seconds, Replay taps the original screen position instead.
 - Taps are performed like a real finger touch, which works even on controls that ignore Android's accessibility "click" command, like Google's search bar.
+- Lists that move on their own (when a screen opens, the keyboard appears, or a tap changes the content) are not recorded as scrolls. When a task runs, a scroll only moves the same list it was recorded on. If that list isn't on screen, the step is skipped rather than scrolling something else.
 - Taps on Home screen app icons are turned into a direct **Open app** step, so it doesn't matter where the icon is. Taps on widgets, like the Google search bar, are kept as real taps on the Home screen.
 - Each run starts from the Home screen, and apps are opened fresh so every run begins in the same state.
 

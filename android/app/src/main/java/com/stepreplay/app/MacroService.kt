@@ -5,15 +5,18 @@ import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -43,6 +46,11 @@ class MacroService : AccessibilityService() {
         private const val POLL_MS = 300L
         private const val SCROLL_BURST_MS = 700L
         private const val GOOGLE_APP = "com.google.android.googlequicksearchbox"
+        private const val LAYOUT_SETTLE_MS = 900L
+        private const val LINK_POLL_MS = 500L
+        private const val LINK_POLLS = 8
+        private val URL_BAR_IDS = listOf("url_bar", "location_bar_edit_text", "mozac_browser_toolbar_url_view", "url_field")
+        private val HOST_PATTERN = Regex("^[\\w-]+(\\.[\\w-]+)+(:\\d+)?([/?#].*)?$")
     }
 
     var mode = Mode.IDLE
@@ -57,6 +65,11 @@ class MacroService : AccessibilityService() {
     private var currentPkg = ""
     private var launcherPkgs = emptySet<String>()
     private var ignoredPkgs = emptySet<String>()
+    private var browserPkgs = emptySet<String>()
+    private var captureTouches = true
+    private var keyboardTop: Int? = null
+    private var lastLayoutChangeAt = 0L
+    private var lastActionAt = 0L
     private var warnedPassword = false
     private var ignoreClicksUntil = 0L
     private var ignoreTextUntil = 0L
@@ -94,6 +107,10 @@ class MacroService : AccessibilityService() {
         val keyboards = getSystemService(InputMethodManager::class.java)
             ?.inputMethodList?.map { it.packageName }.orEmpty()
         ignoredPkgs = keyboards.toSet() + "com.android.systemui" + packageName
+        val browse = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).addCategory(Intent.CATEGORY_BROWSABLE)
+        browserPkgs = packageManager.queryIntentActivities(browse, PackageManager.MATCH_ALL)
+            .map { it.activityInfo.packageName }
+            .toSet()
     }
 
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
@@ -105,11 +122,16 @@ class MacroService : AccessibilityService() {
         refreshPackageSets()
         recorded.clear()
         currentPkg = ""
+        keyboardTop = null
         warnedPassword = false
         mode = Mode.RECORDING
         performGlobalAction(GLOBAL_ACTION_HOME)
         lastStepTime = SystemClock.uptimeMillis()
-        bar.show(getColor(R.color.record), recordingStatus(), alignEnd = false, actions = recordActions())
+        bar.show(
+            getColor(R.color.record), recordingStatus(), alignEnd = false,
+            actions = recordActions(), active = activeChips(),
+        )
+        if (captureTouches) startTouchCapture()
         notifyListeners()
     }
 
@@ -117,21 +139,23 @@ class MacroService : AccessibilityService() {
         "Back" to { performGlobalAction(GLOBAL_ACTION_BACK); addStep(Step(StepType.BACK)) },
         "Enter" to { recordEnter() },
         "Wait" to { addWait() },
-        "Tap" to { startTapCapture() },
+        "Tap" to { toggleTouchCapture() },
         "Clip" to { showClipActions() },
         "Stop" to { stopRecording() },
     )
+
+    private fun activeChips(): Set<String> = if (captureTouches) setOf("Tap") else emptySet()
 
     private fun showClipActions() {
         bar.setActions(listOf(
             "Copy" to { startClipCapture(copy = true) },
             "Paste" to { startClipCapture(copy = false) },
-            "Cancel" to { bar.setActions(recordActions()) },
+            "Cancel" to { bar.setActions(recordActions(), activeChips()) },
         ))
     }
 
     private fun startClipCapture(copy: Boolean) {
-        bar.setActions(recordActions())
+        bar.setActions(recordActions(), activeChips())
         val hint = if (copy) "Tap the text you want to copy" else "Tap the text box to paste into"
         bar.showTapCatcher(hint) { x, y ->
             handler.postDelayed({ if (copy) recordCopyAt(x, y) else recordPasteAt(x, y) }, 150)
@@ -200,6 +224,13 @@ class MacroService : AccessibilityService() {
 
     fun stopRecording() {
         if (mode != Mode.RECORDING) return
+        // A link whose address hasn't been read yet gets one last try while the page is still on screen.
+        for (i in recorded.indices) {
+            val step = recorded[i]
+            if (step.type != StepType.OPEN_URL || step.input.isNotEmpty()) continue
+            recorded[i] = currentUrl(step.pkg)?.let { step.copy(input = it) }
+                ?: step.copy(type = StepType.LAUNCH_APP, fresh = false)
+        }
         mode = Mode.IDLE
         bar.hide()
         while (recorded.isNotEmpty() &&
@@ -234,12 +265,14 @@ class MacroService : AccessibilityService() {
         val delay = if (step.type == StepType.WAIT) step.delayMs else now - lastStepTime
         recorded.add(step.copy(delayMs = delay))
         lastStepTime = now
+        if (step.type != StepType.SCROLL && step.type != StepType.WAIT) lastActionAt = now
         bar.setStatus(recordingStatus())
     }
 
     private fun replaceLast(step: Step) {
         recorded[recorded.lastIndex] = step
         lastStepTime = SystemClock.uptimeMillis()
+        if (step.type != StepType.SCROLL && step.type != StepType.WAIT) lastActionAt = lastStepTime
         bar.setStatus(recordingStatus())
     }
 
@@ -264,28 +297,88 @@ class MacroService : AccessibilityService() {
         addStep(Step(StepType.ENTER, pkg = focused.packageName?.toString().orEmpty()))
     }
 
-    /**
-     * Some controls (like Google's search bar) react to a finger touch but never report a click, so nothing
-     * gets recorded. "Tap" catches the next touch, records the element under it, then performs the real tap.
-     */
-    private fun startTapCapture() {
-        bar.showTapCatcher("Tap the spot you want to record") { x, y ->
-            // Give the catcher overlay time to disappear so the lookup and the tap reach the app underneath.
-            handler.postDelayed({ recordTapAt(x, y) }, 150)
-        }
+    private fun toggleTouchCapture() {
+        captureTouches = !captureTouches
+        if (captureTouches) startTouchCapture() else bar.hideTouchCapture()
+        bar.setActions(recordActions(), activeChips())
+        toast(
+            if (captureTouches) "Every tap is recorded where you touch"
+            else "Tap capture is off. Some taps, like Google search results, may not be recorded.",
+        )
     }
 
-    private fun recordTapAt(x: Float, y: Float) {
-        if (mode != Mode.RECORDING) return
-        val node = nodeAt(x.toInt(), y.toInt())
+    /**
+     * Some controls (Google's search bar, search suggestions and results, for example) react to a finger but never
+     * report a click, so Android alone can't tell Replay they were tapped. While recording, a see-through layer
+     * catches each touch, records the element under it, then performs the same touch on the app underneath.
+     */
+    private fun startTouchCapture() {
+        bar.showTouchCapture(::onCapturedTouch)
+        onWindowsChanged()
+    }
+
+    private fun onCapturedTouch(points: List<PointF>, durationMs: Long) {
+        if (mode != Mode.RECORDING || points.isEmpty()) return
+        val start = points.first()
+        val slop = ViewConfiguration.get(this).scaledTouchSlop * 2f
+        if (points.any { hypot(it.x - start.x, it.y - start.y) > slop }) {
+            // Scrolls record themselves from the list that moved, so a swipe only needs to reach the app.
+            forwardSwipe(points, durationMs)
+            return
+        }
+        recordTouchAt(start.x, start.y, long = durationMs >= ViewConfiguration.getLongPressTimeout())
+    }
+
+    private fun recordTouchAt(x: Float, y: Float, long: Boolean) {
+        val node = nodeAt(x.toInt(), y.toInt())?.let(::tapTarget)
         val pkg = node?.packageName?.toString().orEmpty()
         if (node != null && pkg.isNotEmpty() && pkg !in ignoredPkgs) {
-            addStep(describeNode(StepType.CLICK, pkg, node))
-        } else {
-            toast("Nothing tappable was found there")
+            val step = describeNode(if (long) StepType.LONG_CLICK else StepType.CLICK, pkg, node)
+            // With no label or ID to look for, replay can only use the position, so keep the exact spot touched.
+            val spot = Rect(x.toInt() - 1, y.toInt() - 1, x.toInt() + 1, y.toInt() + 1)
+            addStep(if (step.hasIdentity) step else step.copy(bounds = spot))
         }
         ignoreClicksUntil = SystemClock.uptimeMillis() + 1000
-        tap(x, y, long = false) { }
+        tap(x, y, long) { }
+    }
+
+    /** The element a touch on [node] activates: its nearest clickable parent, unless that is most of the screen. */
+    private fun tapTarget(node: AccessibilityNodeInfo): AccessibilityNodeInfo {
+        val screen = screenRect()
+        val screenArea = screen.width().toLong() * screen.height()
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 6) {
+            if (current.isClickable || current.isLongClickable || current.isEditable) {
+                val r = Rect().also(current::getBoundsInScreen)
+                return if (r.width().toLong() * r.height() < screenArea / 2) current else node
+            }
+            current = current.parent
+            depth++
+        }
+        return node
+    }
+
+    private fun forwardSwipe(points: List<PointF>, durationMs: Long) {
+        val screen = screenRect()
+        val path = Path()
+        points.forEachIndexed { i, p ->
+            val x = p.x.coerceIn(1f, screen.width() - 1f)
+            val y = p.y.coerceIn(1f, screen.height() - 1f)
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        gesture(GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(100L, 5000L))) { }
+    }
+
+    /** Keeps the touch layer off the keyboard so typing goes straight to it, and notes when the keyboard opens or closes. */
+    private fun onWindowsChanged() {
+        val keyboard = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        val top = keyboard?.let { w -> Rect().also { w.getBoundsInScreen(it) }.top }
+        if ((top == null) != (keyboardTop == null)) lastLayoutChangeAt = SystemClock.uptimeMillis()
+        keyboardTop = top
+        // Some keyboards report a window covering most of the screen; keep catching touches there and pass key
+        // presses on like any other tap instead of leaving the screen uncaught.
+        bar.setCaptureBottom(top?.takeIf { it > screenRect().height() * 0.3f })
     }
 
     private fun nodeAt(x: Int, y: Int): AccessibilityNodeInfo? {
@@ -317,14 +410,21 @@ class MacroService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         if (mode != Mode.RECORDING) return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            onWindowsChanged()
+            return
+        }
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName) return
         val isClick = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
             event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED
-        // The "Tap" button already recorded this touch; skip the click event its replayed tap produces.
-        if (isClick && SystemClock.uptimeMillis() < ignoreClicksUntil) return
+        // Captured touches are recorded where they land; the click the app reports for them would repeat the step.
+        if (isClick && (bar.isCapturing || SystemClock.uptimeMillis() < ignoreClicksUntil)) return
         when (event.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> onWindowChanged(pkg)
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                lastLayoutChangeAt = SystemClock.uptimeMillis()
+                onWindowChanged(pkg)
+            }
             AccessibilityEvent.TYPE_VIEW_CLICKED ->
                 if (pkg !in ignoredPkgs) addStep(describe(StepType.CLICK, pkg, event))
             AccessibilityEvent.TYPE_VIEW_LONG_CLICKED ->
@@ -360,7 +460,43 @@ class MacroService : AccessibilityService() {
         val causedByAction = recorded.lastOrNull()?.type in setOf(
             StepType.CLICK, StepType.LONG_CLICK, StepType.BACK, StepType.SET_TEXT, StepType.ENTER,
         )
-        if (!causedByAction) addStep(Step(StepType.LAUNCH_APP, pkg = pkg, fresh = false))
+        if (causedByAction) return
+        // A link opened in an in-app browser: reopening the browser's own main screen would show something else.
+        if (pkg in browserPkgs) addLinkStep(pkg) else addStep(Step(StepType.LAUNCH_APP, pkg = pkg, fresh = false))
+    }
+
+    /** Records "open this link", filling in the address once the browser shows it. */
+    private fun addLinkStep(pkg: String) {
+        addStep(Step(StepType.OPEN_URL, pkg = pkg, fresh = false))
+        fillLink(recorded.lastIndex, pkg, attempt = 0)
+    }
+
+    private fun fillLink(index: Int, pkg: String, attempt: Int) {
+        handler.postDelayed({
+            if (mode != Mode.RECORDING || index > recorded.lastIndex) return@postDelayed
+            val step = recorded[index]
+            if (step.type != StepType.OPEN_URL || step.pkg != pkg || step.input.isNotEmpty()) return@postDelayed
+            val url = currentUrl(pkg)
+            when {
+                url != null -> recorded[index] = step.copy(input = url)
+                attempt < LINK_POLLS -> fillLink(index, pkg, attempt + 1)
+            }
+        }, LINK_POLL_MS)
+    }
+
+    /** The address shown in a browser's address bar, as a full link, or null when none is showing. */
+    private fun currentUrl(pkg: String): String? {
+        val roots = rootsFor(pkg)
+        for (id in URL_BAR_IDS) {
+            for (node in roots.flatMap { it.findAccessibilityNodeInfosByViewId("$pkg:id/$id") }) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText) continue
+                val raw = node.text?.toString()?.trim().orEmpty()
+                if (raw.isEmpty() || raw.any(Char::isWhitespace)) continue
+                if (raw.startsWith("https://") || raw.startsWith("http://")) return raw
+                if (HOST_PATTERN.matches(raw)) return "https://$raw"
+            }
+        }
+        return null
     }
 
     private fun looksLikeAppIcon(step: Step, openedPkg: String): Boolean {
@@ -449,9 +585,13 @@ class MacroService : AccessibilityService() {
     }
 
     private fun recordScroll(pkg: String, event: AccessibilityEvent) {
+        // Home screen pages and widgets depend on the launcher layout; apps are opened directly instead.
+        if (currentPkg.isEmpty() || currentPkg in launcherPkgs) return
         val node = event.source
         if (node != null && !node.isScrollable) return
         val now = SystemClock.uptimeMillis()
+        // Lists also move on their own when a screen opens, the keyboard appears, or a tap changes what they show.
+        if (now - maxOf(lastLayoutChangeAt, lastActionAt) < LAYOUT_SETTLE_MS) return
         val inBurst = now - lastScrollEventTime < SCROLL_BURST_MS
         lastScrollEventTime = now
 
@@ -581,12 +721,34 @@ class MacroService : AccessibilityService() {
             step.className.contains("SearchView") || step.className.contains("EditText")
     }
 
-    /** True once a text box is focused or showing, meaning a search screen has opened and typing can start. */
-    private fun textBoxReady(pkg: String): Boolean {
+    private fun keyboardShowing() = windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+
+    /** How much a node and a screen area overlap: 1 for the same spot, 0 for no overlap. */
+    private fun overlap(node: AccessibilityNodeInfo, area: Rect): Float {
+        if (area.isEmpty) return 0f
+        val r = Rect().also { node.getBoundsInScreen(it) }
+        val shared = Rect()
+        if (!shared.setIntersect(r, area)) return 0f
+        val sharedArea = shared.width().toFloat() * shared.height()
+        val union = r.width().toFloat() * r.height() + area.width().toFloat() * area.height() - sharedArea
+        return if (union <= 0f) 0f else sharedArea / union
+    }
+
+    /**
+     * True once typing can start: the keyboard is up, or a text box other than the tapped bar has focus or appeared.
+     * Some search bars (like the Google app's) are drawn as a text box themselves, so their mere presence doesn't
+     * mean the search screen opened.
+     */
+    private fun textBoxReady(pkg: String, standIn: Rect): Boolean {
+        if (keyboardShowing()) return true
         val roots = rootsFor("")
-        if (roots.any { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.isEditable == true }) return true
+        val focused = roots.firstNotNullOfOrNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+        if (focused != null && focused.isEditable && overlap(focused, standIn) < 0.5f) return true
         val scoped = roots.filter { pkg.isEmpty() || it.packageName?.toString() == pkg }
-        return scoped.any { root -> collect(root, limit = 1500) { it.isEditable && it.isVisibleToUser }.isNotEmpty() }
+        return scoped.any { root ->
+            collect(root, limit = 1500) { it.isEditable && it.isVisibleToUser && overlap(it, standIn) < 0.5f }
+                .isNotEmpty()
+        }
     }
 
     /** The search bar on the current screen, preferring the top of the screen over a bottom "Search" tab. */
@@ -629,14 +791,23 @@ class MacroService : AccessibilityService() {
             .minByOrNull { distance(it, step.bounds) }
     }
 
+    private fun scrollables(pkg: String): List<AccessibilityNodeInfo> =
+        rootsFor(pkg).flatMap { root -> collect(root) { it.isScrollable && it.isVisibleToUser } }
+
+    /**
+     * The list a recorded scroll moved. A list with a different ID, or one in a different part of the screen,
+     * belongs to another screen, and scrolling it would do the wrong thing.
+     */
     private fun findScrollable(step: Step): AccessibilityNodeInfo? {
-        val roots = rootsFor(step.pkg)
+        val all = scrollables(step.pkg)
         if (step.viewId.isNotEmpty()) {
-            roots.flatMap { it.findAccessibilityNodeInfosByViewId(step.viewId) }
-                .firstOrNull { it.isScrollable && it.isVisibleToUser }
+            all.filter { it.viewIdResourceName == step.viewId }
+                .minByOrNull { distance(it, step.bounds) }
                 ?.let { return it }
         }
-        return roots.flatMap { root -> collect(root) { it.isScrollable && it.isVisibleToUser } }
+        return all
+            .filter { step.viewId.isEmpty() || it.viewIdResourceName.isNullOrEmpty() }
+            .filter { step.bounds.isEmpty || overlap(it, step.bounds) >= 0.3f }
             .minByOrNull { distance(it, step.bounds) }
     }
 
@@ -776,6 +947,23 @@ class MacroService : AccessibilityService() {
                 StepType.SCROLL -> scroll(step, deadline)
                 StepType.COPY -> copy(step, deadline)
                 StepType.PASTE -> paste(step, deadline)
+                StepType.OPEN_URL -> openLink(step, deadline)
+            }
+        }
+
+        private fun openLink(step: Step, deadline: Long) {
+            if (step.input.isEmpty()) {
+                launch(step.copy(fresh = false), deadline)
+                return
+            }
+            val view = Intent(Intent.ACTION_VIEW, Uri.parse(step.input))
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            when {
+                runCatching { startActivity(Intent(view).setPackage(step.pkg)) }.isSuccess ->
+                    waitForApp(step.pkg, deadline)
+                runCatching { startActivity(view) }.isSuccess -> later(1500) { advance(true) }
+                else -> advance(false)
             }
         }
 
@@ -884,48 +1072,72 @@ class MacroService : AccessibilityService() {
         /**
          * Search bars like the one in the Google app are stand-ins: touching them opens the real search screen.
          * Some ignore injected touches or the accessibility click, so try each way in turn until a text box is
-         * ready for typing.
+         * ready for typing or the screen has moved on.
          */
         private fun openSearch(step: Step, node: AccessibilityNodeInfo?) {
+            val area = node?.let { n -> Rect().also { n.getBoundsInScreen(it) } } ?: Rect(step.bounds)
             val point = node?.let(::tapPoint)
-                ?: step.bounds.takeIf { !it.isEmpty }?.let { PointF(it.exactCenterX(), it.exactCenterY()) }
+                ?: area.takeIf { !it.isEmpty }?.let { PointF(it.exactCenterX(), it.exactCenterY()) }
             val attempts = mutableListOf<(() -> Unit) -> Unit>()
             if (point != null) attempts += { done -> tap(point.x, point.y, long = false) { done() } }
+            // Opening Google's search screen directly is the most dependable fallback, so it goes right after the tap.
+            if (canOpenGoogleSearch(step.pkg)) attempts += { done -> openGoogleSearch(); done() }
             if (node != null) attempts += { done -> performClickAction(node, long = false); done() }
             if (point != null) {
                 // A slightly longer press, a bit left of center, avoids the mic and camera icons on the bar.
-                val area = node?.let { n -> Rect().also { n.getBoundsInScreen(it) } } ?: step.bounds
                 val x = if (area.isEmpty) point.x else area.left + area.width() * 0.3f
                 attempts += { done ->
                     val path = Path().apply { moveTo(x, point.y) }
                     gesture(GestureDescription.StrokeDescription(path, 0, 180L)) { done() }
                 }
             }
-            if (canOpenGoogleSearch(step.pkg)) attempts += { done -> openGoogleSearch(); done() }
-            tryAttempts(step.pkg, attempts, 0)
+            tryAttempts(step, node, area, attempts, 0)
         }
 
-        private fun tryAttempts(pkg: String, attempts: List<(() -> Unit) -> Unit>, i: Int) {
+        private fun tryAttempts(
+            step: Step,
+            standIn: AccessibilityNodeInfo?,
+            area: Rect,
+            attempts: List<(() -> Unit) -> Unit>,
+            i: Int,
+        ) {
             if (cancelled) return
             if (i >= attempts.size) {
                 advance(false)
                 return
             }
             attempts[i] {
-                waitForTextBox(pkg, now() + 1500) { ready ->
-                    if (ready) advance(true) else tryAttempts(pkg, attempts, i + 1)
+                waitForSearchOpen(step, standIn, area, now() + 1500) { ready ->
+                    if (ready) advance(true) else tryAttempts(step, standIn, area, attempts, i + 1)
                 }
             }
         }
 
-        private fun waitForTextBox(pkg: String, until: Long, done: (Boolean) -> Unit) {
+        private fun waitForSearchOpen(
+            step: Step,
+            standIn: AccessibilityNodeInfo?,
+            area: Rect,
+            until: Long,
+            done: (Boolean) -> Unit,
+        ) {
             later(POLL_MS) {
                 when {
-                    textBoxReady(pkg) -> done(true)
-                    now() < until -> waitForTextBox(pkg, until, done)
+                    textBoxReady(step.pkg, area) || standInGone(step, standIn, area) -> done(true)
+                    now() < until -> waitForSearchOpen(step, standIn, area, until, done)
                     else -> done(false)
                 }
             }
+        }
+
+        /**
+         * True when the tapped element left the screen, meaning the tap did something (a search suggestion that
+         * opened its results, for example). An element redrawn in the same spot doesn't count.
+         */
+        private fun standInGone(step: Step, standIn: AccessibilityNodeInfo?, area: Rect): Boolean {
+            if (standIn == null) return false
+            if (standIn.refresh() && standIn.isVisibleToUser) return false
+            val again = findTarget(step) ?: return true
+            return overlap(again, area) < 0.5f
         }
 
         /**
@@ -987,10 +1199,15 @@ class MacroService : AccessibilityService() {
 
         private fun scroll(step: Step, deadline: Long) {
             val node = findScrollable(step)
+            // Give the list a moment to appear, but not the full timeout: a list that never shows up usually means
+            // a different screen is open.
+            val giveUpAt = deadline - FIND_TIMEOUT_MS + 3000
             when {
                 node != null -> scrollNode(node, step, step.count)
-                now() < deadline && rootsFor(step.pkg).isEmpty() ->
-                    later(POLL_MS) { scroll(step, deadline) }
+                now() < giveUpAt -> later(POLL_MS) { scroll(step, deadline) }
+                // Swiping a different list would only move the wrong thing, so skip the step instead.
+                rootsFor(step.pkg).isEmpty() || scrollables(step.pkg).isNotEmpty() -> advance(false)
+                // Screens with nothing Android can scroll (games, custom drawing) only respond to a real swipe.
                 else -> swipeTimes(step, step.count)
             }
         }

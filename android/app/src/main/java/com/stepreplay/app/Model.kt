@@ -6,7 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-enum class StepType { LAUNCH_APP, CLICK, LONG_CLICK, SET_TEXT, ENTER, SCROLL, BACK, HOME, RECENTS, WAIT, COPY, PASTE }
+enum class StepType { LAUNCH_APP, CLICK, LONG_CLICK, SET_TEXT, ENTER, SCROLL, BACK, HOME, RECENTS, WAIT, COPY, PASTE, OPEN_URL }
 
 data class Step(
     val type: StepType,
@@ -61,6 +61,9 @@ data class Step(
             StepType.WAIT -> "Wait ${delayMs / 1000}s"
             StepType.COPY -> "Copy text" + if (input.isNotEmpty()) " (was \"${input.take(30)}\")" else ""
             StepType.PASTE -> "Paste clipboard" + if (desc.isNotEmpty()) " into \"${desc.take(30)}\"" else ""
+            StepType.OPEN_URL ->
+                if (input.isEmpty()) "Open ${appLabel(context, pkg)}"
+                else "Open link ${input.removePrefix("https://").removePrefix("http://").take(40)}"
         }
     }
 
