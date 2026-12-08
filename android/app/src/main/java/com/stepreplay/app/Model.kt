@@ -23,6 +23,10 @@ data class Step(
     val delayMs: Long = 0L,
     /** Another label from the card holding the element, to tell identical buttons apart (e.g. a profile's name). */
     val context: String = "",
+    /** The name typed earlier in this task when the tap opens what the task itself just created (a new account). */
+    val created: String = "",
+    /** Where new items showed up in the list: "start", "end", or "" when unknown. */
+    val edge: String = "",
 ) {
     val hasIdentity: Boolean get() = viewId.isNotEmpty() || text.isNotEmpty() || desc.isNotEmpty()
 
@@ -43,6 +47,8 @@ data class Step(
         .put("fresh", fresh)
         .put("delayMs", delayMs)
         .put("context", context)
+        .put("created", created)
+        .put("edge", edge)
 
     fun label(context: Context): String {
         val target = when {
@@ -50,7 +56,12 @@ data class Step(
             desc.isNotEmpty() -> "\"${desc.take(40)}\""
             viewId.isNotEmpty() -> viewId.substringAfter(":id/")
             else -> "screen point (${bounds.centerX()}, ${bounds.centerY()})"
-        } + if (this.context.isNotEmpty()) " in \"${this.context.take(30)}\"" else ""
+        } + when {
+            created.isNotEmpty() ->
+                " in new \"${created.take(30)}\"" + if (edge.isNotEmpty()) " ($edge of list)" else ""
+            this.context.isNotEmpty() -> " in \"${this.context.take(30)}\""
+            else -> ""
+        }
         return when (type) {
             StepType.LAUNCH_APP -> "Open ${appLabel(context, pkg)}"
             StepType.CLICK -> "Tap $target"
@@ -85,6 +96,8 @@ data class Step(
             fresh = o.optBoolean("fresh", true),
             delayMs = o.optLong("delayMs", 0L),
             context = o.optString("context"),
+            created = o.optString("created"),
+            edge = o.optString("edge"),
         )
     }
 }
