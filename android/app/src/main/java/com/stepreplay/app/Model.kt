@@ -21,6 +21,8 @@ data class Step(
     val count: Int = 1,
     val fresh: Boolean = true,
     val delayMs: Long = 0L,
+    /** Another label from the card holding the element, to tell identical buttons apart (e.g. a profile's name). */
+    val context: String = "",
 ) {
     val hasIdentity: Boolean get() = viewId.isNotEmpty() || text.isNotEmpty() || desc.isNotEmpty()
 
@@ -40,6 +42,7 @@ data class Step(
         .put("count", count)
         .put("fresh", fresh)
         .put("delayMs", delayMs)
+        .put("context", context)
 
     fun label(context: Context): String {
         val target = when {
@@ -47,7 +50,7 @@ data class Step(
             desc.isNotEmpty() -> "\"${desc.take(40)}\""
             viewId.isNotEmpty() -> viewId.substringAfter(":id/")
             else -> "screen point (${bounds.centerX()}, ${bounds.centerY()})"
-        }
+        } + if (this.context.isNotEmpty()) " in \"${this.context.take(30)}\"" else ""
         return when (type) {
             StepType.LAUNCH_APP -> "Open ${appLabel(context, pkg)}"
             StepType.CLICK -> "Tap $target"
@@ -81,6 +84,7 @@ data class Step(
             count = o.optInt("count", 1),
             fresh = o.optBoolean("fresh", true),
             delayMs = o.optLong("delayMs", 0L),
+            context = o.optString("context"),
         )
     }
 }

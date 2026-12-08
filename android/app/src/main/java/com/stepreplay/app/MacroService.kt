@@ -49,6 +49,9 @@ class MacroService : AccessibilityService() {
         private const val LAYOUT_SETTLE_MS = 900L
         private const val LINK_POLL_MS = 500L
         private const val LINK_POLLS = 8
+        private const val SEEK_AFTER_MS = 2000L
+        private const val SEEK_SETTLE_MS = 700L
+        private const val MAX_SEEKS = 30
         private val URL_BAR_IDS = listOf("url_bar", "location_bar_edit_text", "mozac_browser_toolbar_url_view", "url_field")
         private val HOST_PATTERN = Regex("^[\\w-]+(\\.[\\w-]+)+(:\\d+)?([/?#].*)?$")
     }
@@ -375,10 +378,27 @@ class MacroService : AccessibilityService() {
         val keyboard = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
         val top = keyboard?.let { w -> Rect().also { w.getBoundsInScreen(it) }.top }
         if ((top == null) != (keyboardTop == null)) lastLayoutChangeAt = SystemClock.uptimeMillis()
+        val closed = keyboardTop != null && top == null
         keyboardTop = top
+        if (closed && mode == Mode.RECORDING) onKeyboardClosed()
         // Some keyboards report a window covering most of the screen; keep catching touches there and pass key
         // presses on like any other tap instead of leaving the screen uncaught.
         bar.setCaptureBottom(top?.takeIf { it > screenRect().height() * 0.3f })
+    }
+
+    /**
+     * The keyboard's own Enter, Search or Go key reports nothing to Replay. When the keyboard closes right after
+     * typing, with no tap or Back in between, that key is what closed it, so it becomes a "Press Enter" step.
+     */
+    private fun onKeyboardClosed() {
+        val last = recorded.lastOrNull() ?: return
+        if (last.type != StepType.SET_TEXT || last.input.isEmpty()) return
+        val index = recorded.lastIndex
+        handler.postDelayed({
+            if (mode != Mode.RECORDING || recorded.lastIndex != index) return@postDelayed
+            if (recorded[index].type != StepType.SET_TEXT) return@postDelayed
+            addStep(Step(StepType.ENTER, pkg = last.pkg))
+        }, 700)
     }
 
     private fun nodeAt(x: Int, y: Int): AccessibilityNodeInfo? {
@@ -564,7 +584,7 @@ class MacroService : AccessibilityService() {
         // Widgets report their own package even though they sit inside the launcher's window, so store the
         // window's package: that is where replay has to look for the element.
         val windowPkg = runCatching { node?.window?.root?.packageName?.toString() }.getOrNull()
-        return Step(
+        val step = Step(
             type = type,
             pkg = windowPkg?.takeIf { it.isNotEmpty() } ?: pkg,
             viewId = node?.viewIdResourceName.orEmpty(),
@@ -573,6 +593,78 @@ class MacroService : AccessibilityService() {
             className = node?.className?.toString().orEmpty(),
             bounds = bounds,
         )
+        if (node == null || (type != StepType.CLICK && type != StepType.LONG_CLICK)) return step
+        return step.copy(context = runCatching { contextFor(node, step) }.getOrDefault(""))
+    }
+
+    /**
+     * A label that tells this element apart from identical ones, such as the same "Start browsing" button on every
+     * profile card: the first other words inside the card around it, preferring words found nowhere else on screen.
+     */
+    private fun contextFor(node: AccessibilityNodeInfo, step: Step): String {
+        if (!step.hasIdentity) return ""
+        val root = node.window?.root ?: return ""
+        val own = Rect().also(node::getBoundsInScreen)
+        val twins = lookAlikes(root, step, own)
+        if (twins.isEmpty()) return ""
+        val card = cardAround(node, twins) ?: return ""
+        val ownLabels = setOf(step.text.trim().lowercase(), step.desc.trim().lowercase())
+        val texts = collect(card, limit = 300) { it.isVisibleToUser && ownText(it).isNotEmpty() }
+            .map(::ownText)
+            .filter { it.lowercase() !in ownLabels && it.length <= 80 }
+            .distinct()
+            .take(6)
+        if (texts.isEmpty()) return ""
+        return texts.firstOrNull { t -> collect(root) { labelEquals(it, t) }.size == 1 } ?: texts.first()
+    }
+
+    private fun ownText(node: AccessibilityNodeInfo): String {
+        val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
+        val text = if (showingHint || node.isEditable) "" else node.text?.toString().orEmpty().trim()
+        return text.ifEmpty { node.contentDescription?.toString().orEmpty().trim() }
+    }
+
+    /**
+     * Centers of other elements that replay could mistake for this one: same words or same ID, somewhere else on
+     * screen. The element's own parent and children overlap it, so they never count.
+     */
+    private fun lookAlikes(root: AccessibilityNodeInfo, step: Step, own: Rect): List<PointF> {
+        val r = Rect()
+        return collect(root) { node ->
+            val alike = sameElement(node, step) ||
+                (step.viewId.isNotEmpty() && node.viewIdResourceName == step.viewId)
+            alike && Rect().also(node::getBoundsInScreen).let { !Rect.intersects(it, own) && !it.isEmpty }
+        }.map { node ->
+            node.getBoundsInScreen(r)
+            PointF(r.exactCenterX(), r.exactCenterY())
+        }
+    }
+
+    /** The largest container around [node] that holds none of its look-alikes: the card it belongs to. */
+    private fun cardAround(node: AccessibilityNodeInfo, twins: List<PointF>): AccessibilityNodeInfo? {
+        val screen = screenRect()
+        val screenArea = screen.width().toLong() * screen.height()
+        var card: AccessibilityNodeInfo? = null
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        val r = Rect()
+        while (current != null && depth < 10) {
+            current.getBoundsInScreen(r)
+            if (twins.any { r.contains(it.x.toInt(), it.y.toInt()) }) break
+            if (r.width().toLong() * r.height() > screenArea * 0.6) break
+            card = current
+            current = current.parent
+            depth++
+        }
+        return card
+    }
+
+    /** True when [node] sits in the card that shows the step's context label. */
+    private fun inContext(node: AccessibilityNodeInfo, step: Step): Boolean {
+        val root = node.window?.root ?: return false
+        val own = Rect().also(node::getBoundsInScreen)
+        val card = cardAround(node, lookAlikes(root, step, own)) ?: return false
+        return collect(card, limit = 300) { textMatches(it, step.context) }.isNotEmpty()
     }
 
     private fun firstChildText(node: AccessibilityNodeInfo, depth: Int): String {
@@ -597,10 +689,21 @@ class MacroService : AccessibilityService() {
             }
             return
         }
+        // Typing happens with the keyboard up or in the focused box. Anything else is the app changing its own text,
+        // like a browser's address bar showing "youtube - Google Search" after a search.
+        val typing = keyboardTop != null || keyboardShowing() || node?.isFocused == true
+        if (!typing) return
         val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node?.isShowingHintText == true
         val value = if (showingHint) "" else node?.text?.toString() ?: event.text.joinToString("")
         val step = describe(StepType.SET_TEXT, pkg, event).copy(text = "", input = value)
         val last = recorded.lastOrNull()
+        val sameBox = last != null && last.type == StepType.SET_TEXT && last.pkg == step.pkg && last.viewId == step.viewId
+        if (sameBox && value.isEmpty() && last!!.input.length >= 2) {
+            // The whole message vanished at once: the keyboard's Send/Enter key submitted it (chat apps). A box that
+            // shrinks back to one line moves, so the position isn't compared here.
+            addStep(Step(StepType.ENTER, pkg = last.pkg))
+            return
+        }
         if (last != null && last.type == StepType.SET_TEXT && last.sameTarget(step)) {
             replaceLast(step.copy(delayMs = last.delayMs))
         } else {
@@ -766,6 +869,8 @@ class MacroService : AccessibilityService() {
                 node.isVisibleToUser && Rect().also(node::getBoundsInScreen).intersect(screen) &&
                     (!strict || sameElement(node, step))
             }
+            // Identical buttons on several cards: only the one on the recorded card will do, never a look-alike.
+            .filter { node -> step.context.isEmpty() || inContext(node, step) }
             .minByOrNull { node ->
                 var score = distance(node, step.bounds)
                 if (step.viewId.isNotEmpty() && node.viewIdResourceName != step.viewId) score += 400
@@ -1011,6 +1116,10 @@ class MacroService : AccessibilityService() {
         }
 
         private fun execute(step: Step, deadline: Long) {
+            stepStartedAt = now()
+            seekForward = true
+            seeks = 0
+            seekDone = false
             when (step.type) {
                 StepType.LAUNCH_APP -> launch(step, deadline)
                 StepType.BACK -> { performGlobalAction(GLOBAL_ACTION_BACK); advance(true) }
@@ -1138,13 +1247,66 @@ class MacroService : AccessibilityService() {
             when {
                 node != null && search -> openSearch(step, node)
                 node != null -> clickNode(node, long) { advance(true) }
+                step.hasIdentity && waiting && !search && shouldSeek(step) -> seek(step, deadline)
                 step.hasIdentity && waiting -> later(POLL_MS) { click(step, deadline, wentHome = true) }
+                // Tapping the same-looking button on another card would open the wrong thing.
+                step.context.isNotEmpty() -> advance(false)
                 search -> openSearch(step, null)
                 step.bounds.isEmpty -> advance(false)
                 else -> tap(step.bounds.exactCenterX(), step.bounds.exactCenterY(), long) { ok ->
                     advance(ok && !step.hasIdentity)
                 }
             }
+        }
+
+        private var stepStartedAt = 0L
+        private var seekForward = true
+        private var seeks = 0
+        private var seekDone = false
+
+        /**
+         * After a short wait for the screen to load, an element that still isn't showing is looked for by scrolling
+         * the app's list: down to the end first, then back up to the top.
+         */
+        private fun shouldSeek(step: Step): Boolean =
+            !seekDone && seeks < MAX_SEEKS && step.pkg !in launcherPkgs &&
+                now() - stepStartedAt > SEEK_AFTER_MS && rootsFor(step.pkg).isNotEmpty()
+
+        private fun seek(step: Step, deadline: Long) {
+            val list = seekList(step)
+            if (list == null) {
+                seekDone = true
+                later(POLL_MS) { click(step, deadline, wentHome = true) }
+                return
+            }
+            val action = if (seekForward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            when {
+                list.performAction(action) -> {
+                    seeks++
+                    later(SEEK_SETTLE_MS) { click(step, deadline + SEEK_SETTLE_MS, wentHome = true) }
+                }
+                seekForward -> {
+                    seekForward = false
+                    later(POLL_MS) { click(step, deadline, wentHome = true) }
+                }
+                else -> {
+                    seekDone = true
+                    later(POLL_MS) { click(step, deadline, wentHome = true) }
+                }
+            }
+        }
+
+        /** The list the element was in: the one around its recorded spot, otherwise the largest one on screen. */
+        private fun seekList(step: Step): AccessibilityNodeInfo? {
+            val lists = scrollables(step.pkg)
+            val r = Rect()
+            val area = { n: AccessibilityNodeInfo -> n.getBoundsInScreen(r); r.width().toLong() * r.height() }
+            if (!step.bounds.isEmpty) {
+                lists.filter { n -> n.getBoundsInScreen(r); r.contains(step.bounds.centerX(), step.bounds.centerY()) }
+                    .minByOrNull(area)
+                    ?.let { return it }
+            }
+            return lists.maxByOrNull(area)
         }
 
         /**
@@ -1243,7 +1405,9 @@ class MacroService : AccessibilityService() {
                         putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, step.input)
                     }
                     node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                    advance(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
+                    lastTyped = node
+                    val accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    later(300) { confirmTyped(node, step.input, accepted) }
                 }
                 // No text box yet, usually because the tap on a search bar was never recorded. Open it ourselves.
                 !triedOpening && now() > deadline - FIND_TIMEOUT_MS + 2500 -> {
@@ -1263,12 +1427,48 @@ class MacroService : AccessibilityService() {
             }
         }
 
+        /**
+         * Some boxes (in apps drawn with their own toolkit) say they took the text but stay empty. Those get the text
+         * pasted in instead, replacing whatever the box held.
+         */
+        private fun confirmTyped(node: AccessibilityNodeInfo, input: String, accepted: Boolean) {
+            if (input.isEmpty() || !node.refresh() || shows(node, input)) {
+                advance(accepted || input.isEmpty())
+                return
+            }
+            setClipboard(input)
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val length = node.text?.length ?: 0
+            if (length > 0) {
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, length)
+                })
+            }
+            node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            later(300) { advance(node.refresh() && shows(node, input)) }
+        }
+
+        private var lastTyped: AccessibilityNodeInfo? = null
+
+        /** The box this task typed into last, when it is still on screen (setting text doesn't always focus it). */
+        private fun lastTypedBox(pkg: String): AccessibilityNodeInfo? = lastTyped?.takeIf { box ->
+            box.refresh() && box.isVisibleToUser && (pkg.isEmpty() || box.packageName?.toString() == pkg)
+        }
+
+        private fun shows(node: AccessibilityNodeInfo, input: String): Boolean {
+            val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
+            val shown = if (showingHint) "" else node.text?.toString().orEmpty()
+            return shown.trim() == input.trim() || (input.isNotBlank() && shown.contains(input.trim()))
+        }
+
         private fun enter(step: Step, deadline: Long) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                 advance(false)
                 return
             }
             val node = rootsFor(step.pkg).firstNotNullOfOrNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+                ?: lastTypedBox(step.pkg)?.also { it.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
             when {
                 node != null -> advance(node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id))
                 now() < deadline -> later(POLL_MS) { enter(step, deadline) }
