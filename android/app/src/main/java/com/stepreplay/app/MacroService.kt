@@ -412,6 +412,7 @@ class MacroService : AccessibilityService() {
         if (mode != Mode.RECORDING) return
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             onWindowsChanged()
+            checkForeground(null)
             return
         }
         val pkg = event.packageName?.toString() ?: return
@@ -423,7 +424,7 @@ class MacroService : AccessibilityService() {
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 lastLayoutChangeAt = SystemClock.uptimeMillis()
-                onWindowChanged(pkg)
+                checkForeground(pkg)
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED ->
                 if (pkg !in ignoredPkgs) addStep(describe(StepType.CLICK, pkg, event))
@@ -436,30 +437,57 @@ class MacroService : AccessibilityService() {
         }
     }
 
+    private val foregroundCheck = Runnable { if (mode == Mode.RECORDING) foregroundPkg()?.let(::onWindowChanged) }
+
+    /**
+     * Apps (the Google app above all, through its home screen feed and search widget) announce windows that never
+     * come to the front. Only the app that owns the focused full-screen window counts as opened; when Android hasn't
+     * caught up yet, look again a moment later.
+     */
+    private fun checkForeground(eventPkg: String?) {
+        val front = foregroundPkg()
+        if (front != null && (eventPkg == null || front == eventPkg)) {
+            onWindowChanged(front)
+            return
+        }
+        handler.removeCallbacks(foregroundCheck)
+        handler.postDelayed(foregroundCheck, 350)
+    }
+
+    private fun foregroundPkg(): String? {
+        val apps = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        val front = apps.firstOrNull { it.isFocused } ?: apps.firstOrNull { it.isActive } ?: apps.maxByOrNull { it.layer }
+        return front?.root?.packageName?.toString()?.takeIf { it.isNotEmpty() && it !in ignoredPkgs }
+    }
+
     private fun onWindowChanged(pkg: String) {
         if (pkg in ignoredPkgs || pkg == currentPkg) return
         val previous = currentPkg
         currentPkg = pkg
         if (pkg in launcherPkgs) return
 
-        if (previous.isEmpty() || previous in launcherPkgs) {
+        val lastAction = recorded.lastOrNull { it.type != StepType.WAIT && it.type != StepType.SCROLL }
+        val fromHome = previous.isEmpty() || previous in launcherPkgs || lastAction?.pkg in launcherPkgs
+        if (fromHome) {
             val lastHomeTap = recorded.lastOrNull()?.takeIf { it.pkg in launcherPkgs }
-            if (lastHomeTap != null && !looksLikeAppIcon(lastHomeTap, pkg)) {
-                // A home screen widget (like the Google search bar) opens a specific screen, not the app's main
-                // page, so keep the real tap instead of turning it into "open app".
+            if (lastHomeTap != null && pkg == GOOGLE_APP && isSearchWidgetTap(lastHomeTap)) {
+                // The home screen's Google search bar opens Google's search screen, not the app's main page,
+                // so keep the real tap instead of turning it into "open app".
                 return
             }
-            // Launcher taps (icons, folders, app drawer) depend on the home layout, so replace them
-            // with a direct "open app" step that works regardless of where the icon is.
-            while (recorded.isNotEmpty() && recorded.last().pkg in launcherPkgs) {
+            // Anything else started from the home screen (an icon, a folder, the app drawer or its search) depends on
+            // the home layout, so it becomes a direct "open app" step for exactly the app that came up.
+            while (recorded.isNotEmpty() &&
+                (recorded.last().pkg in launcherPkgs || recorded.last().type == StepType.HOME)
+            ) {
                 recorded.removeAt(recorded.lastIndex)
             }
             addStep(Step(StepType.LAUNCH_APP, pkg = pkg, fresh = true))
             return
         }
-        val causedByAction = recorded.lastOrNull()?.type in setOf(
-            StepType.CLICK, StepType.LONG_CLICK, StepType.BACK, StepType.SET_TEXT, StepType.ENTER,
-        )
+        val causedByAction = lastAction != null &&
+            (lastAction.pkg.isEmpty() || lastAction.pkg == previous) &&
+            lastAction.type in setOf(StepType.CLICK, StepType.LONG_CLICK, StepType.BACK, StepType.SET_TEXT, StepType.ENTER)
         if (causedByAction) return
         // A link opened in an in-app browser: reopening the browser's own main screen would show something else.
         if (pkg in browserPkgs) addLinkStep(pkg) else addStep(Step(StepType.LAUNCH_APP, pkg = pkg, fresh = false))
@@ -499,19 +527,15 @@ class MacroService : AccessibilityService() {
         return null
     }
 
-    private fun looksLikeAppIcon(step: Step, openedPkg: String): Boolean {
-        val idOwner = step.viewId.substringBefore(":id/", "")
-        if (idOwner.isNotEmpty() && idOwner !in launcherPkgs) return false
-        val names = listOf(step.text, step.desc).map { it.trim() }.filter { it.isNotEmpty() }
-        if (names.isEmpty()) return true
-        if (names.any { it.contains("search", ignoreCase = true) }) return false
-        val appName = appLabel(this, openedPkg).trim()
-        return names.any {
-            it.equals(appName, ignoreCase = true) ||
-                it.contains(appName, ignoreCase = true) ||
-                appName.contains(it, ignoreCase = true)
-        }
+    /** A tap on the Google search bar widget, as opposed to an app icon or the app drawer's own search box. */
+    private fun isSearchWidgetTap(step: Step): Boolean {
+        if (step.viewId.startsWith("$GOOGLE_APP:") || mentionsGoogle(step.text) || mentionsGoogle(step.desc)) return true
+        // The app drawer's search box is a real text box; the Google widget only looks like one.
+        val mentions = mentionsSearch(step.text) || mentionsSearch(step.desc) || mentionsSearch(step.viewId)
+        return mentions && !step.className.contains("EditText")
     }
+
+    private fun mentionsGoogle(value: String?) = value?.contains("google", ignoreCase = true) == true
 
     private fun describe(type: StepType, pkg: String, event: AccessibilityEvent): Step = describeNode(
         type,
@@ -627,8 +651,18 @@ class MacroService : AccessibilityService() {
         if (mode != Mode.IDLE || macro.steps.isEmpty()) return
         refreshPackageSets()
         mode = Mode.PLAYING
-        player = Player(macro).also { it.start() }
+        player = Player(macro.copy(steps = withoutStrayGoogle(macro.steps).toMutableList())).also { it.start() }
         notifyListeners()
+    }
+
+    /**
+     * Tasks recorded before 1.5 can start with "Open Google" that came from the home screen's Google feed, not from
+     * the user, followed by the real tap on an app icon. That Google step is dropped so the icon tap opens the app.
+     */
+    private fun withoutStrayGoogle(steps: List<Step>): List<Step> = steps.filterIndexed { i, step ->
+        if (step.type != StepType.LAUNCH_APP || step.pkg != GOOGLE_APP) return@filterIndexed true
+        val next = steps.drop(i + 1).firstOrNull { it.type != StepType.WAIT }
+        !(next != null && next.type == StepType.CLICK && next.pkg in launcherPkgs && !isSearchWidgetTap(next))
     }
 
     fun stopPlayback() {
@@ -688,23 +722,54 @@ class MacroService : AccessibilityService() {
         return hypot((r.exactCenterX() - target.exactCenterX()).toDouble(), (r.exactCenterY() - target.exactCenterY()).toDouble())
     }
 
-    private fun findTarget(step: Step): AccessibilityNodeInfo? {
+    /** Same words on screen, allowing long text (a post, a result title) to be cut short or end differently. */
+    private fun textMatches(node: AccessibilityNodeInfo, value: String): Boolean {
+        val want = value.trim()
+        if (want.isEmpty()) return false
+        if (labelEquals(node, want)) return true
+        if (!node.isEditable && firstChildText(node, 0).equals(want, ignoreCase = true)) return true
+        val prefix = want.take(24)
+        return want.length >= 24 && labels(node).any { it.length >= 24 && it.startsWith(prefix, ignoreCase = true) }
+    }
+
+    /**
+     * True when a node is the recorded element itself: it shows the same text or description, or, for an element
+     * with no words, has the same ID. A different button that merely shares an ID or contains the words is not it.
+     */
+    private fun sameElement(node: AccessibilityNodeInfo, step: Step): Boolean {
+        if (step.text.isNotEmpty() && textMatches(node, step.text)) return true
+        if (step.desc.isNotEmpty() && labelEquals(node, step.desc)) return true
+        return step.text.isEmpty() && step.desc.isEmpty() &&
+            step.viewId.isNotEmpty() && node.viewIdResourceName == step.viewId
+    }
+
+    /**
+     * Finds the recorded element. With [strict], only the same element counts, so replay waits for it to load instead
+     * of tapping whatever is closest; without it, the nearest partial match is accepted as a last resort.
+     */
+    private fun findTarget(step: Step, strict: Boolean = true): AccessibilityNodeInfo? {
         val roots = rootsFor(step.pkg)
         if (roots.isEmpty()) return null
         val candidates = mutableListOf<AccessibilityNodeInfo>()
         if (step.viewId.isNotEmpty()) {
             roots.forEach { candidates += it.findAccessibilityNodeInfosByViewId(step.viewId) }
         }
-        val needsTextSearch = step.text.isNotEmpty() && candidates.none { labelEquals(it, step.text) }
-        if (needsTextSearch) roots.forEach { candidates += it.findAccessibilityNodeInfosByText(step.text) }
-        if (candidates.isEmpty() && step.desc.isNotEmpty()) {
+        if (step.text.isNotEmpty() && candidates.none { textMatches(it, step.text) }) {
+            roots.forEach { candidates += it.findAccessibilityNodeInfosByText(step.text.trim().take(80)) }
+        }
+        if (step.desc.isNotEmpty() && candidates.none { labelEquals(it, step.desc) }) {
             roots.forEach { root -> candidates += collect(root) { labelEquals(it, step.desc) } }
         }
+        val screen = screenRect()
         return candidates
-            .filter { it.isVisibleToUser }
+            .filter { node ->
+                node.isVisibleToUser && Rect().also(node::getBoundsInScreen).intersect(screen) &&
+                    (!strict || sameElement(node, step))
+            }
             .minByOrNull { node ->
                 var score = distance(node, step.bounds)
-                if (step.text.isNotEmpty() && !labelEquals(node, step.text)) score += 5000
+                if (step.viewId.isNotEmpty() && node.viewIdResourceName != step.viewId) score += 400
+                if (step.text.isNotEmpty() && !textMatches(node, step.text)) score += 5000
                 if (step.desc.isNotEmpty() && !labelEquals(node, step.desc)) score += 2000
                 score
             }
@@ -765,8 +830,15 @@ class MacroService : AccessibilityService() {
         }
     }
 
-    private fun canOpenGoogleSearch(pkg: String) =
-        (pkg == GOOGLE_APP || pkg in launcherPkgs) && packageManager.getLaunchIntentForPackage(GOOGLE_APP) != null
+    /**
+     * Opening Google search directly is only a stand-in for a search that really happened in Google: the Google app
+     * itself, or the home screen's Google search bar. A tap meant for another app must never end up in Google.
+     */
+    private fun canOpenGoogleSearch(step: Step, nextPkg: String?): Boolean {
+        if (packageManager.getLaunchIntentForPackage(GOOGLE_APP) == null) return false
+        if (step.pkg == GOOGLE_APP) return true
+        return step.pkg in launcherPkgs && (nextPkg == GOOGLE_APP || isSearchWidgetTap(step))
+    }
 
     /** Opens the Google app's search screen with the keyboard up, the same screen its search bar leads to. */
     private fun openGoogleSearch() {
@@ -899,6 +971,10 @@ class MacroService : AccessibilityService() {
         }
 
         private fun now() = SystemClock.uptimeMillis()
+
+        /** The app the task moves on to after the current step, to tell what a home screen tap was meant to open. */
+        private fun nextPkg(): String? = macro.steps.drop(index + 1)
+            .firstOrNull { it.type != StepType.WAIT && it.pkg.isNotEmpty() }?.pkg
 
         private fun beginRound() {
             index = 0
@@ -1056,11 +1132,13 @@ class MacroService : AccessibilityService() {
             val search = !long && isSearchStep(step)
             // Search bars often have no stable label, so don't spend the full timeout looking before tapping.
             val giveUpAt = if (search) minOf(deadline, deadline - FIND_TIMEOUT_MS + 3000) else deadline
-            val node = if (step.hasIdentity) findTarget(step) else null
+            val waiting = now() < giveUpAt
+            // Wait for the exact element while time remains; only then settle for the closest partial match.
+            val node = if (step.hasIdentity) findTarget(step, strict = waiting) else null
             when {
                 node != null && search -> openSearch(step, node)
                 node != null -> clickNode(node, long) { advance(true) }
-                step.hasIdentity && now() < giveUpAt -> later(POLL_MS) { click(step, deadline, wentHome = true) }
+                step.hasIdentity && waiting -> later(POLL_MS) { click(step, deadline, wentHome = true) }
                 search -> openSearch(step, null)
                 step.bounds.isEmpty -> advance(false)
                 else -> tap(step.bounds.exactCenterX(), step.bounds.exactCenterY(), long) { ok ->
@@ -1081,7 +1159,7 @@ class MacroService : AccessibilityService() {
             val attempts = mutableListOf<(() -> Unit) -> Unit>()
             if (point != null) attempts += { done -> tap(point.x, point.y, long = false) { done() } }
             // Opening Google's search screen directly is the most dependable fallback, so it goes right after the tap.
-            if (canOpenGoogleSearch(step.pkg)) attempts += { done -> openGoogleSearch(); done() }
+            if (canOpenGoogleSearch(step, nextPkg())) attempts += { done -> openGoogleSearch(); done() }
             if (node != null) attempts += { done -> performClickAction(node, long = false); done() }
             if (point != null) {
                 // A slightly longer press, a bit left of center, avoids the mic and camera icons on the bar.
@@ -1169,10 +1247,11 @@ class MacroService : AccessibilityService() {
                 }
                 // No text box yet, usually because the tap on a search bar was never recorded. Open it ourselves.
                 !triedOpening && now() > deadline - FIND_TIMEOUT_MS + 2500 -> {
-                    val bar = findSearchBar(step.pkg)
+                    // Typing belongs to the app it was recorded in; a home screen search bar would lead elsewhere.
+                    val bar = if (step.pkg in launcherPkgs) null else findSearchBar(step.pkg)
                     when {
                         bar != null -> clickNode(bar, long = false) { later(1200) { type(step, deadline + 3000, true) } }
-                        canOpenGoogleSearch(step.pkg) -> {
+                        step.pkg == GOOGLE_APP && canOpenGoogleSearch(step, GOOGLE_APP) -> {
                             openGoogleSearch()
                             later(1500) { type(step, deadline + 3000, true) }
                         }
