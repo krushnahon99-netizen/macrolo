@@ -40,6 +40,8 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 
 ## Links and in-app browsers
 
+- Tapping a link on a web page (like a Google search result) records where the link leads, shown as **Tap ... (link to site.com)**. When the task runs, Replay taps the result that leads to that same site, even if other results show similar words or sit in a different order. If that result isn't on the page at all, Replay opens the address directly.
+
 - When an app opens a web page in its built-in browser (like Google search results opening a site), Replay records it as **Open link** with the page address. When the task runs, it opens that address directly instead of the browser's start page.
 - Only the address shown in the browser's address bar is saved. Some in-app browsers show just the site name, so a deep page may open at the site's home page.
 

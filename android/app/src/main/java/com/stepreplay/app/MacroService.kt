@@ -58,6 +58,10 @@ class MacroService : AccessibilityService() {
         private const val JUMP_MOVE_MS = 150L
         private const val ENTER_CHECK_MS = 900L
         private val ENTER_KEY_LABELS = setOf("enter", "return", "search", "go", "done", "send", "next", "submit", "↵", "⏎")
+        /** Where Chrome and Android WebViews (the Google app's results too) put the address a link points to. */
+        private const val TARGET_URL_KEY = "AccessibilityNodeInfo.targetUrl"
+        private const val OFFSCREEN_KEY = "AccessibilityNodeInfo.offscreen"
+        private const val LINK_CHECK_MS = 1500L
         private val URL_BAR_IDS = listOf("url_bar", "location_bar_edit_text", "mozac_browser_toolbar_url_view", "url_field")
         private val HOST_PATTERN = Regex("^[\\w-]+(\\.[\\w-]+)+(:\\d+)?([/?#].*)?$")
     }
@@ -606,12 +610,72 @@ class MacroService : AccessibilityService() {
             bounds = bounds,
         )
         if (node == null || (type != StepType.CLICK && type != StepType.LONG_CLICK)) return step
+        // A web link is told apart by where it leads. Words on a search result (a site name like "Vercel") repeat
+        // on other results, so matching by them taps the wrong site.
+        val link = runCatching { linkOf(node) }.getOrDefault("")
+        if (link.isNotEmpty()) return step.copy(link = link)
         val withContext = step.copy(context = runCatching { contextFor(node, step) }.getOrDefault(""))
         val created = runCatching { createdNameAround(node, withContext) }.getOrNull() ?: return withContext
         return withContext.copy(
             created = created,
             edge = runCatching { listEdge(node) }.getOrDefault(""),
         )
+    }
+
+    /** The address a web link points to, read from the tapped element, the link around it, or the one link inside it. */
+    private fun linkOf(node: AccessibilityNodeInfo): String {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 6) {
+            targetUrl(current)?.let { return it }
+            current = current.parent
+            depth++
+        }
+        val inside = collect(node, limit = 200) { targetUrl(it) != null }.mapNotNull(::targetUrl).distinct()
+        return inside.singleOrNull().orEmpty()
+    }
+
+    private fun targetUrl(node: AccessibilityNodeInfo): String? =
+        runCatching { node.extras?.getCharSequence(TARGET_URL_KEY)?.toString() }.getOrNull()
+            ?.let(::linkDestination)
+            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+
+    /** Showing on screen right now, not just present further down a web page. */
+    private fun onScreen(node: AccessibilityNodeInfo): Boolean {
+        if (!node.isVisibleToUser) return false
+        if (runCatching { node.extras?.getBoolean(OFFSCREEN_KEY, false) }.getOrNull() == true) return false
+        val r = Rect().also(node::getBoundsInScreen)
+        return r.intersect(screenRect()) && !r.isEmpty
+    }
+
+    /**
+     * The link that leads to the recorded page: the same page first, otherwise another link to the same site (search
+     * results change their tracking extras between searches). Among several, the one showing on screen with the
+     * recorded words, closest to the recorded spot.
+     */
+    private fun findLink(step: Step): AccessibilityNodeInfo? {
+        val page = linkPage(step.link)
+        val host = step.linkHost
+        val sameSiteCounts = host.isNotEmpty() && !host.contains("google.")
+        val scored = rootsFor(step.pkg).flatMap { root ->
+            collect(root, limit = 5000) { targetUrl(it) != null }
+        }.mapNotNull { node ->
+            val url = targetUrl(node) ?: return@mapNotNull null
+            when {
+                linkPage(url) == page -> node to 0
+                sameSiteCounts && linkHostOf(url) == host -> node to 1
+                else -> null
+            }
+        }
+        val best = scored.minOfOrNull { it.second } ?: return null
+        return scored.filter { it.second == best }.map { it.first }.minByOrNull { node ->
+            var score = distance(node, step.bounds)
+            if (!onScreen(node)) score += 100_000
+            if (step.text.isNotEmpty() && !textMatches(node, step.text) &&
+                collect(node, limit = 100) { textMatches(it, step.text) }.isEmpty()
+            ) score += 5_000
+            score
+        }
     }
 
     /**
@@ -1022,6 +1086,7 @@ class MacroService : AccessibilityService() {
 
     /** A search bar near the top of the screen. A "Search" tab in the bottom navigation is a normal tap. */
     private fun isSearchStep(step: Step): Boolean {
+        if (step.link.isNotEmpty()) return false
         val inBottomNav = !step.bounds.isEmpty && step.bounds.top > screenRect().height() * 0.8f
         if (inBottomNav) return false
         return mentionsSearch(step.text) || mentionsSearch(step.desc) ||
@@ -1463,12 +1528,19 @@ class MacroService : AccessibilityService() {
             val giveUpAt = if (search) minOf(deadline, deadline - FIND_TIMEOUT_MS + 3000) else deadline
             val waiting = now() < giveUpAt
             // Wait for the exact element while time remains; only then settle for the closest partial match.
-            val node = if (step.hasIdentity) findTarget(step, strict = waiting) else null
+            val node = when {
+                step.link.isNotEmpty() -> findLink(step)
+                step.hasIdentity -> findTarget(step, strict = waiting)
+                else -> null
+            }
             when {
+                node != null && step.link.isNotEmpty() -> openResult(step, node, long)
                 node != null && search -> openSearch(step, node)
                 node != null -> clickNode(node, long) { advance(true) }
                 step.hasIdentity && waiting && !search && shouldSeek(step) -> seek(step, deadline)
                 step.hasIdentity && waiting -> later(POLL_MS) { click(step, deadline, wentHome = true) }
+                // Tapping another result would open the wrong site, so go to the recorded address itself.
+                step.link.isNotEmpty() -> openLinkDirectly(step)
                 // Tapping the same-looking button on another card would open the wrong thing.
                 step.context.isNotEmpty() -> advance(false)
                 search -> openSearch(step, null)
@@ -1477,6 +1549,39 @@ class MacroService : AccessibilityService() {
                     advance(ok && !step.hasIdentity)
                 }
             }
+        }
+
+        /**
+         * Opens the matching search result. A result further down the page is brought into view first. Web pages
+         * follow a link on the accessibility click, which also can't land on a toolbar drawn over the page; a real
+         * tap follows only if the page stayed put.
+         */
+        private fun openResult(step: Step, node: AccessibilityNodeInfo, long: Boolean, shown: Boolean = false) {
+            if (!shown && !onScreen(node) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+                later(600) { openResult(step, findLink(step) ?: node, long, shown = true) }
+                return
+            }
+            val windowBefore = rootInActiveWindow?.windowId
+            if (!performClickAction(node, long)) {
+                clickNode(node, long) { advance(true) }
+                return
+            }
+            later(LINK_CHECK_MS) {
+                val stayed = node.refresh() && onScreen(node) && rootInActiveWindow?.windowId == windowBefore
+                if (stayed) clickNode(node, long) { advance(true) } else advance(true)
+            }
+        }
+
+        private fun openLinkDirectly(step: Step) {
+            toast("The result for ${step.linkHost} wasn't on the page, so Replay opened it directly")
+            val view = Intent(Intent.ACTION_VIEW, Uri.parse(step.link))
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            // The app the result was tapped in keeps the next steps working, when it can open links itself.
+            val opened = runCatching { startActivity(Intent(view).setPackage(step.pkg)) }.isSuccess ||
+                runCatching { startActivity(view) }.isSuccess
+            if (opened) later(LINK_CHECK_MS) { advance(true) } else advance(false)
         }
 
         private var stepStartedAt = 0L

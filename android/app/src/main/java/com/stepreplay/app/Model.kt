@@ -27,8 +27,13 @@ data class Step(
     val created: String = "",
     /** Where new items showed up in the list: "start", "end", or "" when unknown. */
     val edge: String = "",
+    /** The web address a tapped link leads to (a Google search result, for example), or "" for anything else. */
+    val link: String = "",
 ) {
-    val hasIdentity: Boolean get() = viewId.isNotEmpty() || text.isNotEmpty() || desc.isNotEmpty()
+    val hasIdentity: Boolean get() = viewId.isNotEmpty() || text.isNotEmpty() || desc.isNotEmpty() || link.isNotEmpty()
+
+    /** The site a link leads to, without "www.", like "example.vercel.app". */
+    val linkHost: String get() = linkHostOf(link)
 
     fun sameTarget(other: Step): Boolean =
         pkg == other.pkg && viewId == other.viewId && bounds == other.bounds
@@ -49,6 +54,7 @@ data class Step(
         .put("context", context)
         .put("created", created)
         .put("edge", edge)
+        .put("link", link)
 
     fun label(context: Context): String {
         val target = when {
@@ -61,7 +67,7 @@ data class Step(
                 " in new \"${created.take(30)}\"" + if (edge.isNotEmpty()) " ($edge of list)" else ""
             this.context.isNotEmpty() -> " in \"${this.context.take(30)}\""
             else -> ""
-        }
+        } + if (linkHost.isNotEmpty()) " (link to $linkHost)" else ""
         return when (type) {
             StepType.LAUNCH_APP -> "Open ${appLabel(context, pkg)}"
             StepType.CLICK -> "Tap $target"
@@ -98,8 +104,38 @@ data class Step(
             context = o.optString("context"),
             created = o.optString("created"),
             edge = o.optString("edge"),
+            link = o.optString("link"),
         )
     }
+}
+
+/**
+ * The real destination of a web link. Google often links results through "google.com/url?q=<site>", which would
+ * make every result look like the same Google address.
+ */
+fun linkDestination(raw: String): String {
+    val url = raw.trim()
+    if (url.isEmpty()) return ""
+    val uri = runCatching { android.net.Uri.parse(url) }.getOrNull() ?: return url
+    val host = uri.host.orEmpty().lowercase()
+    if (host.contains("google.") && uri.path == "/url") {
+        val target = runCatching { uri.getQueryParameter("q") ?: uri.getQueryParameter("url") }.getOrNull()
+        if (!target.isNullOrEmpty() && target.startsWith("http")) return target
+    }
+    return url
+}
+
+fun linkHostOf(link: String): String {
+    if (link.isEmpty()) return ""
+    val host = runCatching { android.net.Uri.parse(link).host }.getOrNull().orEmpty().lowercase()
+    return host.removePrefix("www.")
+}
+
+/** The page a link opens, ignoring "www.", a trailing slash and tracking extras: "site.com/path". */
+fun linkPage(link: String): String {
+    if (link.isEmpty()) return ""
+    val path = runCatching { android.net.Uri.parse(link).path }.getOrNull().orEmpty().trimEnd('/')
+    return linkHostOf(link) + path
 }
 
 data class Macro(
