@@ -7,7 +7,7 @@
     <string name="permission_body">Open Accessibility settings, choose Installed apps (or Downloaded apps), then Replay, and switch it on.\n\nIf the switch is greyed out (Android 13+): open App info for Replay, tap the three-dot menu, choose Allow restricted settings, then try again.</string>
     <string name="open_settings">Open Accessibility settings</string>
     <string name="record_new">Record new task</string>
-    <string name="tips">While recording, use the floating bar: Tap turns on Exact Tap Mode so every tap or long-press records both the item and its exact spot on screen, Back presses back, Enter submits the keyboard, Wait adds a pause, and Stop saves. Press Volume Down to stop a running task.</string>
+    <string name="tips">While recording, every tap records both the item and its exact spot on screen. Use the floating bar for Back, Enter (the keyboard search/send key), Wait to add a pause, and Stop when you are done. Turn off Tap only if an app needs drag or pinch gestures. Press Volume Down to stop a running task.</string>
     <string name="your_tasks">Your tasks</string>
     <string name="empty">No tasks yet. Tap Record, do your steps, then tap Stop on the floating bar.</string>
     <string name="run">Run</string>

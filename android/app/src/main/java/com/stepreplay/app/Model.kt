@@ -6,7 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-enum class StepType { LAUNCH_APP, CLICK, LONG_CLICK, SET_TEXT, ENTER, SCROLL, BACK, HOME, RECENTS, WAIT, COPY, PASTE }
+enum class StepType { LAUNCH_APP, CLICK, LONG_CLICK, SET_TEXT, ENTER, SCROLL, BACK, HOME, RECENTS, WAIT, COPY, PASTE, OPEN_URL }
 
 data class Step(
     val type: StepType,
@@ -27,9 +27,20 @@ data class Step(
     val count: Int = 1,
     val fresh: Boolean = true,
     val delayMs: Long = 0L,
+    /** Another label from the card holding the element, to tell identical buttons apart (e.g. a profile's name). */
+    val context: String = "",
+    /** The name typed earlier in this task when the tap opens what the task itself just created (a new account). */
+    val created: String = "",
+    /** Where new items showed up in the list: "start", "end", or "" when unknown. */
+    val edge: String = "",
+    /** The web address a tapped link leads to (a Google search result, for example), or "" for anything else. */
+    val link: String = "",
 ) {
-    val hasIdentity: Boolean get() = viewId.isNotEmpty() || text.isNotEmpty() || desc.isNotEmpty()
+    val hasIdentity: Boolean get() = viewId.isNotEmpty() || text.isNotEmpty() || desc.isNotEmpty() || link.isNotEmpty()
     val hasTapPoint: Boolean get() = tapX >= 0f && tapY >= 0f
+
+    /** The site a link leads to, without "www.", like "example.vercel.app". */
+    val linkHost: String get() = linkHostOf(link)
 
     fun sameTarget(other: Step): Boolean =
         pkg == other.pkg && viewId == other.viewId && bounds == other.bounds
@@ -53,6 +64,10 @@ data class Step(
         .put("count", count)
         .put("fresh", fresh)
         .put("delayMs", delayMs)
+        .put("context", context)
+        .put("created", created)
+        .put("edge", edge)
+        .put("link", link)
 
     fun label(context: Context): String {
         val pointLabel = when {
@@ -65,7 +80,12 @@ data class Step(
             desc.isNotEmpty() -> "\"${desc.take(40)}\""
             viewId.isNotEmpty() -> viewId.substringAfter(":id/")
             else -> pointLabel
-        }
+        } + when {
+            created.isNotEmpty() ->
+                " in new \"${created.take(30)}\"" + if (edge.isNotEmpty()) " ($edge of list)" else ""
+            this.context.isNotEmpty() -> " in \"${this.context.take(30)}\""
+            else -> ""
+        } + if (linkHost.isNotEmpty()) " (link to $linkHost)" else ""
         return when (type) {
             StepType.LAUNCH_APP -> "Open ${appLabel(context, pkg)}"
             StepType.CLICK -> "Tap $target"
@@ -79,6 +99,9 @@ data class Step(
             StepType.WAIT -> "Wait ${delayMs / 1000}s"
             StepType.COPY -> "Copy text" + if (input.isNotEmpty()) " (was \"${input.take(30)}\")" else ""
             StepType.PASTE -> "Paste clipboard" + if (desc.isNotEmpty()) " into \"${desc.take(30)}\"" else ""
+            StepType.OPEN_URL ->
+                if (input.isEmpty()) "Open ${appLabel(context, pkg)}"
+                else "Open link ${input.removePrefix("https://").removePrefix("http://").take(40)}"
         }
     }
 
@@ -102,8 +125,41 @@ data class Step(
             count = o.optInt("count", 1),
             fresh = o.optBoolean("fresh", true),
             delayMs = o.optLong("delayMs", 0L),
+            context = o.optString("context"),
+            created = o.optString("created"),
+            edge = o.optString("edge"),
+            link = o.optString("link"),
         )
     }
+}
+
+/**
+ * The real destination of a web link. Google often links results through "google.com/url?q=<site>", which would
+ * make every result look like the same Google address.
+ */
+fun linkDestination(raw: String): String {
+    val url = raw.trim()
+    if (url.isEmpty()) return ""
+    val uri = runCatching { android.net.Uri.parse(url) }.getOrNull() ?: return url
+    val host = uri.host.orEmpty().lowercase()
+    if (host.contains("google.") && uri.path == "/url") {
+        val target = runCatching { uri.getQueryParameter("q") ?: uri.getQueryParameter("url") }.getOrNull()
+        if (!target.isNullOrEmpty() && target.startsWith("http")) return target
+    }
+    return url
+}
+
+fun linkHostOf(link: String): String {
+    if (link.isEmpty()) return ""
+    val host = runCatching { android.net.Uri.parse(link).host }.getOrNull().orEmpty().lowercase()
+    return host.removePrefix("www.")
+}
+
+/** The page a link opens, ignoring "www.", a trailing slash and tracking extras: "site.com/path". */
+fun linkPage(link: String): String {
+    if (link.isEmpty()) return ""
+    val path = runCatching { android.net.Uri.parse(link).path }.getOrNull().orEmpty().trimEnd('/')
+    return linkHostOf(link) + path
 }
 
 data class Macro(
@@ -112,11 +168,14 @@ data class Macro(
     val steps: MutableList<Step>,
     var repeat: Int = 1,
     val createdAt: Long = System.currentTimeMillis(),
+    /** How fast steps follow each other: 1 to 6 times the recorded pace, or [Speed.MAX]. */
+    var speed: Int = 1,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("name", name)
         .put("repeat", repeat)
+        .put("speed", speed)
         .put("createdAt", createdAt)
         .put("steps", JSONArray().also { arr -> steps.forEach { arr.put(it.toJson()) } })
 
@@ -129,9 +188,19 @@ data class Macro(
                 steps = MutableList(arr.length()) { Step.fromJson(arr.getJSONObject(it)) },
                 repeat = o.optInt("repeat", 1),
                 createdAt = o.optLong("createdAt", System.currentTimeMillis()),
+                speed = o.optInt("speed", 1).takeIf { it in Speed.CHOICES } ?: 1,
             )
         }
     }
+}
+
+object Speed {
+    const val MAX = 0
+    val CHOICES = listOf(1, 2, 3, 4, 5, 6, MAX)
+
+    fun label(speed: Int) = if (speed == MAX) "Max" else "${speed}x"
+
+    fun next(speed: Int): Int = CHOICES[(CHOICES.indexOf(speed).coerceAtLeast(0) + 1) % CHOICES.size]
 }
 
 fun appLabel(context: Context, pkg: String): String = try {

@@ -11,12 +11,12 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 ## Record a task
 
 1. Tap **Record new task**. Your phone goes to the Home screen and a red floating bar appears.
-2. Do the task normally: open apps, tap, type, and scroll.
+2. Do the task normally: open apps, tap, type, and scroll. The step count on the bar goes up with each tap.
 3. Use the floating bar for things Android can't detect on its own:
    - **Back**: use this instead of the back swipe gesture.
    - **Enter**: the keyboard's search/send/go key (Android 11+).
    - **Wait**: adds a 2 second pause. Tap it more than once for a longer pause.
-   - **Tap**: toggles **Exact Tap Mode** (`Tap ON`). While enabled, every tap or long-press anywhere on screen records **both** the UI element underneath and the exact `(x, y)` spot and press duration, flashes a red ring to confirm, and passes the real touch straight through to the app (swipes pass through too). Tap **Tap ON** again to turn it off.
+   - **Tap** (on by default, shown in blue): every tap or long-press is caught where you touch it, recording **both** the UI element underneath and the exact `(x, y)` spot and press duration, flashes a red ring to confirm, and passes the touch on to the app. This records taps Android never reports, like Google search suggestions and search results. Swipes and scrolls are passed on too, a moment after you lift your finger. Turn it off only if an app needs drag, pinch, or drawing gestures.
    - **Stop**: saves the task.
 4. Give the task a name.
 
@@ -25,6 +25,7 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 - Tap **Run** next to a task. A blue bar shows progress. Tap **Stop** on the bar or press **Volume Down** to stop at any time.
 - Use **⋮ > Add to Home screen** to start a task with one tap.
 - Use **⋮ > Repeat** to run a task several times in a row.
+- Use **⋮ > Speed** to run steps faster: 1x (as recorded) up to 6x, or **Maximum**. While a task runs, tap the speed button (like **2x**) on the blue bar to switch to the next speed; the task keeps it for next time. Pauses added with the **Wait** button stay as long as you set them. If steps start getting missed, an app is slower to load than the chosen speed, so pick a lower one.
 - Use **⋮ > View and edit steps** to remove extra steps that were recorded by mistake.
 
 ## Copy and paste
@@ -35,8 +36,15 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 
 ## Search bars
 
-- Search bars like the one in the Google app only open the real search screen when touched. When a task taps one, Replay checks that a text box opened and, if not, tries again in other ways, including opening Google search directly.
+- Search bars like the one in the Google app only open the real search screen when touched. When a task taps one, Replay checks that the search screen actually opened (the keyboard came up or a new text box appeared) and, if not, opens Google search directly or tries other ways to tap.
 - If a task types into a search box but the tap that opened it was not recorded, Replay opens the search bar itself before typing.
+
+## Links and in-app browsers
+
+- Tapping a link on a web page (like a Google search result) records where the link leads, shown as **Tap ... (link to site.com)**. When the task runs, Replay taps the result that leads to that same site, even if other results show similar words or sit in a different order. If that result isn't on the page at all, Replay opens the address directly.
+
+- When an app opens a web page in its built-in browser (like Google search results opening a site), Replay records it as **Open link** with the page address. When the task runs, it opens that address directly instead of the browser's start page.
+- Only the address shown in the browser's address bar is saved. Some in-app browsers show just the site name, so a deep page may open at the site's home page.
 
 ## Back up and restore tasks
 
@@ -46,10 +54,11 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 
 ## How it works
 
-- Taps are matched by the button's ID, text, description (including child icons/labels), tree path, and screen position, so Replay picks the right control even when multiple identical buttons appear on screen.
-- When exact coordinates are recorded (in Exact Tap Mode), Replay preserves both the element and your exact relative spot inside it — tapping the exact pixel when the layout is unchanged, or the same relative spot on the element if it shifted slightly, and falling back to scaled screen coordinates when no UI element exists (like games, maps, or canvases).
-- A brief tap ring flashes on screen when recording in Exact Tap Mode (red) and when replaying taps (blue) so you can see the exact spot being tapped.
+- Taps are matched by the button's ID, text, description (including child icons/labels), tree path, link destination, and screen position, so Replay picks the right control even when multiple identical buttons appear on screen.
+- When exact coordinates are recorded, Replay preserves both the element and your exact relative spot inside it — tapping the exact pixel when the layout is unchanged, or the same relative spot on the element if it shifted slightly, and falling back to scaled screen coordinates when no UI element exists (like games, maps, or canvases).
+- A brief tap ring flashes on screen when recording (red) and when replaying taps (blue) so you can see the exact spot being tapped.
 - Taps are performed like a real finger touch (including exact long-press durations), which works even on controls that ignore Android's accessibility "click" command, like Google's search bar.
+- Lists that move on their own (when a screen opens, the keyboard appears, or a tap changes the content) are not recorded as scrolls. When a task runs, a scroll only moves the same list it was recorded on. If that list isn't on screen, the step is skipped rather than scrolling something else.
 - Taps on Home screen app icons are turned into a direct **Open app** step, so it doesn't matter where the icon is. Taps on widgets, like the Google search bar, are kept as real taps on the Home screen.
 - Each run starts from the Home screen, and apps are opened fresh so every run begins in the same state.
 
