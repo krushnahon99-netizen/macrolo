@@ -34,12 +34,13 @@ class MacroAdapter(
         val macro = items[position]
         val context = holder.itemView.context
         val apps = macro.steps
-            .filter { it.type == StepType.LAUNCH_APP }
+            .filter { it.type == StepType.LAUNCH_APP || it.type == StepType.OPEN_URL }
             .map { appLabel(context, it.pkg) }
             .distinct()
         val parts = mutableListOf("${macro.steps.size} steps")
         if (apps.isNotEmpty()) parts += apps.joinToString(", ")
         if (macro.repeat > 1) parts += "runs ${macro.repeat}x"
+        if (macro.speed != 1) parts += "speed ${Speed.label(macro.speed)}"
 
         holder.name.text = macro.name
         holder.meta.text = parts.joinToString("  ·  ")
