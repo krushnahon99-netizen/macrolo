@@ -16,6 +16,12 @@ data class Step(
     val desc: String = "",
     val className: String = "",
     val bounds: Rect = Rect(),
+    val tapX: Float = -1f,
+    val tapY: Float = -1f,
+    val screenW: Int = 0,
+    val screenH: Int = 0,
+    val holdMs: Long = 0L,
+    val nodePath: String = "",
     val input: String = "",
     val forward: Boolean = true,
     val count: Int = 1,
@@ -23,6 +29,7 @@ data class Step(
     val delayMs: Long = 0L,
 ) {
     val hasIdentity: Boolean get() = viewId.isNotEmpty() || text.isNotEmpty() || desc.isNotEmpty()
+    val hasTapPoint: Boolean get() = tapX >= 0f && tapY >= 0f
 
     fun sameTarget(other: Step): Boolean =
         pkg == other.pkg && viewId == other.viewId && bounds == other.bounds
@@ -35,6 +42,12 @@ data class Step(
         .put("desc", desc)
         .put("className", className)
         .put("bounds", bounds.flattenToString())
+        .put("tapX", tapX.toDouble())
+        .put("tapY", tapY.toDouble())
+        .put("screenW", screenW)
+        .put("screenH", screenH)
+        .put("holdMs", holdMs)
+        .put("nodePath", nodePath)
         .put("input", input)
         .put("forward", forward)
         .put("count", count)
@@ -42,11 +55,16 @@ data class Step(
         .put("delayMs", delayMs)
 
     fun label(context: Context): String {
+        val pointLabel = when {
+            hasTapPoint -> "screen point (${tapX.toInt()}, ${tapY.toInt()})"
+            !bounds.isEmpty -> "screen point (${bounds.centerX()}, ${bounds.centerY()})"
+            else -> "screen point"
+        }
         val target = when {
             text.isNotEmpty() -> "\"${text.take(40)}\""
             desc.isNotEmpty() -> "\"${desc.take(40)}\""
             viewId.isNotEmpty() -> viewId.substringAfter(":id/")
-            else -> "screen point (${bounds.centerX()}, ${bounds.centerY()})"
+            else -> pointLabel
         }
         return when (type) {
             StepType.LAUNCH_APP -> "Open ${appLabel(context, pkg)}"
@@ -73,6 +91,12 @@ data class Step(
             desc = o.optString("desc"),
             className = o.optString("className"),
             bounds = Rect.unflattenFromString(o.optString("bounds")) ?: Rect(),
+            tapX = o.optDouble("tapX", -1.0).toFloat(),
+            tapY = o.optDouble("tapY", -1.0).toFloat(),
+            screenW = o.optInt("screenW", 0),
+            screenH = o.optInt("screenH", 0),
+            holdMs = o.optLong("holdMs", 0L),
+            nodePath = o.optString("nodePath"),
             input = o.optString("input"),
             forward = o.optBoolean("forward", true),
             count = o.optInt("count", 1),
