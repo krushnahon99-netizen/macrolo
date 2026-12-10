@@ -42,6 +42,8 @@ class MacroService : AccessibilityService() {
         private const val FIND_TIMEOUT_MS = 8000L
         private const val POLL_MS = 300L
         private const val SCROLL_BURST_MS = 700L
+        private const val LONG_PRESS_THRESHOLD_MS = 450L
+        private const val MAX_HOLD_MS = 3000L
         private const val GOOGLE_APP = "com.google.android.googlequicksearchbox"
     }
 
@@ -54,10 +56,13 @@ class MacroService : AccessibilityService() {
     private val recorded = mutableListOf<Step>()
     private var lastStepTime = 0L
     private var lastScrollEventTime = 0L
+    private var lastClickTime = 0L
+    private var lastWindowChangeTime = 0L
     private var currentPkg = ""
     private var launcherPkgs = emptySet<String>()
     private var ignoredPkgs = emptySet<String>()
     private var warnedPassword = false
+    private var exactTapMode = false
     private var ignoreClicksUntil = 0L
     private var ignoreTextUntil = 0L
     private var player: Player? = null
@@ -106,6 +111,9 @@ class MacroService : AccessibilityService() {
         recorded.clear()
         currentPkg = ""
         warnedPassword = false
+        exactTapMode = false
+        lastClickTime = 0L
+        lastWindowChangeTime = 0L
         mode = Mode.RECORDING
         performGlobalAction(GLOBAL_ACTION_HOME)
         lastStepTime = SystemClock.uptimeMillis()
@@ -117,12 +125,13 @@ class MacroService : AccessibilityService() {
         "Back" to { performGlobalAction(GLOBAL_ACTION_BACK); addStep(Step(StepType.BACK)) },
         "Enter" to { recordEnter() },
         "Wait" to { addWait() },
-        "Tap" to { startTapCapture() },
+        (if (exactTapMode) "Tap ON" else "Tap") to { toggleExactTapMode() },
         "Clip" to { showClipActions() },
         "Stop" to { stopRecording() },
     )
 
     private fun showClipActions() {
+        if (exactTapMode) setExactTapMode(false)
         bar.setActions(listOf(
             "Copy" to { startClipCapture(copy = true) },
             "Paste" to { startClipCapture(copy = false) },
@@ -200,6 +209,7 @@ class MacroService : AccessibilityService() {
 
     fun stopRecording() {
         if (mode != Mode.RECORDING) return
+        exactTapMode = false
         mode = Mode.IDLE
         bar.hide()
         while (recorded.isNotEmpty() &&
@@ -265,27 +275,135 @@ class MacroService : AccessibilityService() {
     }
 
     /**
-     * Some controls (like Google's search bar) react to a finger touch but never report a click, so nothing
-     * gets recorded. "Tap" catches the next touch, records the element under it, then performs the real tap.
+     * Exact Tap Mode catches every finger tap or long-press on screen, records both the UI element
+     * underneath and the exact screen coordinates, then performs the real touch through to the app.
      */
-    private fun startTapCapture() {
-        bar.showTapCatcher("Tap the spot you want to record") { x, y ->
-            // Give the catcher overlay time to disappear so the lookup and the tap reach the app underneath.
-            handler.postDelayed({ recordTapAt(x, y) }, 150)
-        }
+    private fun toggleExactTapMode() {
+        val next = !exactTapMode
+        setExactTapMode(next)
+        toast(if (next) "Exact Tap ON: every tap records the item and exact spot" else "Exact Tap OFF")
     }
 
-    private fun recordTapAt(x: Float, y: Float) {
-        if (mode != Mode.RECORDING) return
-        val node = nodeAt(x.toInt(), y.toInt())
-        val pkg = node?.packageName?.toString().orEmpty()
-        if (node != null && pkg.isNotEmpty() && pkg !in ignoredPkgs) {
-            addStep(describeNode(StepType.CLICK, pkg, node))
+    private fun setExactTapMode(enabled: Boolean) {
+        exactTapMode = enabled
+        if (enabled) {
+            bar.showContinuousTapCatcher(
+                onTap = { x, y, holdMs -> onExactTapCaught(x, y, holdMs) },
+                onSwipe = { x1, y1, x2, y2, durationMs -> onExactSwipeCaught(x1, y1, x2, y2, durationMs) },
+            )
         } else {
-            toast("Nothing tappable was found there")
+            bar.hideTapCatcher()
         }
-        ignoreClicksUntil = SystemClock.uptimeMillis() + 1000
-        tap(x, y, long = false) { }
+        bar.setActions(recordActions())
+    }
+
+    private fun onExactTapCaught(x: Float, y: Float, holdMs: Long) {
+        if (mode != Mode.RECORDING) return
+        bar.setCatcherPassThrough(true)
+        handler.postDelayed({
+            if (mode != Mode.RECORDING) {
+                bar.setCatcherPassThrough(false)
+                return@postDelayed
+            }
+            recordTapAt(x, y, holdMs) {
+                if (exactTapMode && mode == Mode.RECORDING) bar.setCatcherPassThrough(false)
+            }
+        }, 60)
+    }
+
+    private fun onExactSwipeCaught(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+        if (mode != Mode.RECORDING) return
+        bar.setCatcherPassThrough(true)
+        handler.postDelayed({
+            if (mode != Mode.RECORDING) {
+                bar.setCatcherPassThrough(false)
+                return@postDelayed
+            }
+            val path = Path().apply {
+                moveTo(x1.coerceAtLeast(1f), y1.coerceAtLeast(1f))
+                lineTo(x2.coerceAtLeast(1f), y2.coerceAtLeast(1f))
+            }
+            val duration = durationMs.coerceIn(120L, 800L)
+            gesture(GestureDescription.StrokeDescription(path, 0, duration)) {
+                if (exactTapMode && mode == Mode.RECORDING) bar.setCatcherPassThrough(false)
+            }
+        }, 60)
+    }
+
+    private fun recordTapAt(x: Float, y: Float, holdMs: Long = 0L, done: () -> Unit = {}) {
+        if (mode != Mode.RECORDING) {
+            done()
+            return
+        }
+        val rawNode = nodeAt(x.toInt(), y.toInt())
+        val node = bestTapNode(rawNode)
+        val pkg = node?.packageName?.toString().orEmpty()
+        val isLong = holdMs >= LONG_PRESS_THRESHOLD_MS
+        val recordedHold = if (isLong) holdMs.coerceIn(500L, MAX_HOLD_MS) else 0L
+        val stepType = if (isLong) StepType.LONG_CLICK else StepType.CLICK
+
+        val step = if (node != null && pkg.isNotEmpty() && pkg !in ignoredPkgs) {
+            describeNode(stepType, pkg, node, tapX = x, tapY = y, holdMs = recordedHold)
+        } else {
+            val screen = screenRect()
+            val fallbackPkg = activeWindowPkg(x.toInt(), y.toInt())
+            Step(
+                type = stepType,
+                pkg = fallbackPkg,
+                bounds = Rect(x.toInt() - 1, y.toInt() - 1, x.toInt() + 1, y.toInt() + 1),
+                tapX = x,
+                tapY = y,
+                screenW = screen.width(),
+                screenH = screen.height(),
+                holdMs = recordedHold,
+            )
+        }
+        addStep(step)
+        bar.showTapIndicator(x, y, R.color.record)
+        ignoreClicksUntil = SystemClock.uptimeMillis() + recordedHold + 900L
+        tap(x, y, long = isLong, holdMs = recordedHold) { done() }
+    }
+
+    /**
+     * Keeps the tapped leaf node when it already has an identifier or label; otherwise checks up to
+     * two tight ancestors so icon-only buttons inherit their clickable container's ID or description.
+     */
+    private fun bestTapNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (hasNodeIdentity(node)) return node
+        val screen = screenRect()
+        val maxArea = (screen.width().toLong() * screen.height()) / 4L
+        var parent = node.parent
+        var depth = 0
+        val bounds = Rect()
+        while (parent != null && depth < 2) {
+            parent.getBoundsInScreen(bounds)
+            val area = bounds.width().toLong() * bounds.height()
+            if (parent.isVisibleToUser && area in 1..maxArea && (hasNodeIdentity(parent) || parent.isClickable)) {
+                return parent
+            }
+            parent = parent.parent
+            depth++
+        }
+        return node
+    }
+
+    private fun hasNodeIdentity(node: AccessibilityNodeInfo): Boolean =
+        !node.viewIdResourceName.isNullOrEmpty() ||
+            !node.text.isNullOrBlank() ||
+            !node.contentDescription.isNullOrBlank()
+
+    private fun activeWindowPkg(x: Int, y: Int): String {
+        val bounds = Rect()
+        val pkg = windows
+            .sortedByDescending { it.layer }
+            .firstOrNull { w ->
+                w.getBoundsInScreen(bounds)
+                val rootPkg = w.root?.packageName?.toString()
+                w.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                    bounds.contains(x, y) && rootPkg != null && rootPkg !in ignoredPkgs
+            }?.root?.packageName?.toString()
+        return pkg ?: rootInActiveWindow?.packageName?.toString()?.takeIf { it !in ignoredPkgs }.orEmpty()
     }
 
     private fun nodeAt(x: Int, y: Int): AccessibilityNodeInfo? {
@@ -320,20 +438,44 @@ class MacroService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName) return
         val isClick = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
-            event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED
-        // The "Tap" button already recorded this touch; skip the click event its replayed tap produces.
+            event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED ||
+            event.eventType == AccessibilityEvent.TYPE_VIEW_SELECTED
+        // Exact Tap Mode already recorded this touch; skip the synthetic event its replayed tap produces.
         if (isClick && SystemClock.uptimeMillis() < ignoreClicksUntil) return
         when (event.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> onWindowChanged(pkg)
-            AccessibilityEvent.TYPE_VIEW_CLICKED ->
-                if (pkg !in ignoredPkgs) addStep(describe(StepType.CLICK, pkg, event))
-            AccessibilityEvent.TYPE_VIEW_LONG_CLICKED ->
-                if (pkg !in ignoredPkgs) addStep(describe(StepType.LONG_CLICK, pkg, event))
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                lastWindowChangeTime = SystemClock.uptimeMillis()
+                onWindowChanged(pkg)
+            }
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> if (pkg !in ignoredPkgs) {
+                lastClickTime = SystemClock.uptimeMillis()
+                addStep(describe(StepType.CLICK, pkg, event))
+            }
+            AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> if (pkg !in ignoredPkgs) {
+                lastClickTime = SystemClock.uptimeMillis()
+                addStep(describe(StepType.LONG_CLICK, pkg, event))
+            }
+            AccessibilityEvent.TYPE_VIEW_SELECTED -> if (pkg !in ignoredPkgs) {
+                recordSelectionTap(pkg, event)
+            }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ->
                 if (pkg !in ignoredPkgs) recordText(pkg, event)
             AccessibilityEvent.TYPE_VIEW_SCROLLED ->
                 if (pkg !in ignoredPkgs) recordScroll(pkg, event)
         }
+    }
+
+    /** Records taps on tabs, chips, or radio items that only emit TYPE_VIEW_SELECTED instead of a click. */
+    private fun recordSelectionTap(pkg: String, event: AccessibilityEvent) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastClickTime < 400L || now - lastWindowChangeTime < 500L) return
+        val node = event.source ?: return
+        if (!node.isVisibleToUser || !node.isSelected) return
+        if (!node.isClickable && node.parent?.isClickable != true) return
+        val bounds = Rect().also { node.getBoundsInScreen(it) }
+        if (bounds.isEmpty) return
+        lastClickTime = now
+        addStep(describe(StepType.CLICK, pkg, event))
     }
 
     private fun onWindowChanged(pkg: String) {
@@ -391,13 +533,18 @@ class MacroService : AccessibilityService() {
         node: AccessibilityNodeInfo?,
         fallbackText: String = "",
         fallbackDesc: String = "",
+        tapX: Float = -1f,
+        tapY: Float = -1f,
+        holdMs: Long = 0L,
     ): Step {
         val bounds = Rect().also { node?.getBoundsInScreen(it) }
+        val screen = screenRect()
         val editable = node?.isEditable == true
         var text = if (editable) "" else node?.text?.toString().orEmpty()
         if (text.isEmpty() && !editable) text = fallbackText
         if (text.isEmpty() && node != null && !editable) text = firstChildText(node, 0)
         var desc = node?.contentDescription?.toString() ?: fallbackDesc
+        if (desc.isEmpty() && node != null && !editable) desc = firstChildDesc(node, 0)
         if (desc.isEmpty() && editable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             desc = node?.hintText?.toString().orEmpty()
         }
@@ -412,6 +559,12 @@ class MacroService : AccessibilityService() {
             desc = desc.take(200),
             className = node?.className?.toString().orEmpty(),
             bounds = bounds,
+            tapX = tapX,
+            tapY = tapY,
+            screenW = screen.width(),
+            screenH = screen.height(),
+            holdMs = holdMs,
+            nodePath = buildNodePath(node),
         )
     }
 
@@ -425,6 +578,52 @@ class MacroService : AccessibilityService() {
             if (nested.isNotEmpty()) return nested
         }
         return ""
+    }
+
+    private fun firstChildDesc(node: AccessibilityNodeInfo, depth: Int): String {
+        if (depth > 3) return ""
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val d = child.contentDescription?.toString().orEmpty().trim()
+            if (d.isNotEmpty()) return d
+            val nested = firstChildDesc(child, depth + 1)
+            if (nested.isNotEmpty()) return nested
+        }
+        return ""
+    }
+
+    private fun buildNodePath(node: AccessibilityNodeInfo?): String {
+        if (node == null) return ""
+        val indices = ArrayDeque<Int>()
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 14) {
+            val parent = current.parent ?: break
+            var idx = -1
+            for (i in 0 until parent.childCount) {
+                if (parent.getChild(i) == current) {
+                    idx = i
+                    break
+                }
+            }
+            if (idx < 0) break
+            indices.addFirst(idx)
+            current = parent
+            depth++
+        }
+        return indices.joinToString("/")
+    }
+
+    private fun nodeAtPath(root: AccessibilityNodeInfo, path: String): AccessibilityNodeInfo? {
+        if (path.isEmpty()) return null
+        var current: AccessibilityNodeInfo? = root
+        for (part in path.split('/')) {
+            val idx = part.toIntOrNull() ?: return null
+            val node = current ?: return null
+            if (idx < 0 || idx >= node.childCount) return null
+            current = node.getChild(idx)
+        }
+        return current
     }
 
     private fun recordText(pkg: String, event: AccessibilityEvent) {
@@ -505,6 +704,7 @@ class MacroService : AccessibilityService() {
     private fun cancelEverything() {
         player?.cancelled = true
         player = null
+        exactTapMode = false
         handler.removeCallbacksAndMessages(null)
         if (::bar.isInitialized) bar.hide()
         mode = Mode.IDLE
@@ -542,10 +742,77 @@ class MacroService : AccessibilityService() {
     private fun labelEquals(node: AccessibilityNodeInfo, value: String) =
         labels(node).any { it.equals(value.trim(), ignoreCase = true) }
 
+    private fun nodeMatchesLabel(node: AccessibilityNodeInfo, value: String): Boolean {
+        val target = value.trim()
+        if (target.isEmpty()) return false
+        if (labelEquals(node, target)) return true
+        val visible = visibleText(node)
+        if (visible.equals(target, ignoreCase = true)) return true
+        val childDesc = firstChildDesc(node, 0)
+        return childDesc.equals(target, ignoreCase = true)
+    }
+
     private fun distance(node: AccessibilityNodeInfo, target: Rect): Double {
         if (target.isEmpty) return 0.0
         val r = Rect().also { node.getBoundsInScreen(it) }
         return hypot((r.exactCenterX() - target.exactCenterX()).toDouble(), (r.exactCenterY() - target.exactCenterY()).toDouble())
+    }
+
+    private fun recordedTapPoint(step: Step): PointF? {
+        val rawX: Float
+        val rawY: Float
+        when {
+            step.hasTapPoint -> {
+                rawX = step.tapX
+                rawY = step.tapY
+            }
+            !step.bounds.isEmpty -> {
+                rawX = step.bounds.exactCenterX()
+                rawY = step.bounds.exactCenterY()
+            }
+            else -> return null
+        }
+        val screen = screenRect()
+        val scaledX = if (step.screenW > 0 && step.screenW != screen.width()) {
+            rawX * screen.width() / step.screenW.toFloat()
+        } else {
+            rawX
+        }
+        val scaledY = if (step.screenH > 0 && step.screenH != screen.height()) {
+            rawY * screen.height() / step.screenH.toFloat()
+        } else {
+            rawY
+        }
+        return PointF(
+            scaledX.coerceIn(1f, (screen.width() - 1f).coerceAtLeast(1f)),
+            scaledY.coerceIn(1f, (screen.height() - 1f).coerceAtLeast(1f)),
+        )
+    }
+
+    /**
+     * Resolves where to tap inside a matched node. When exact finger coordinates were recorded inside
+     * the element's bounds, preserves the same relative spot inside the element so both the same item
+     * and the same place on it are tapped even if the layout shifted slightly.
+     */
+    private fun resolveTapPoint(step: Step, node: AccessibilityNodeInfo): PointF? {
+        val nodeRect = Rect().also { node.getBoundsInScreen(it) }
+        if (!nodeRect.intersect(screenRect()) || nodeRect.isEmpty) return null
+        if (step.hasTapPoint && !step.bounds.isEmpty && step.bounds.width() > 0 && step.bounds.height() > 0) {
+            val relX = ((step.tapX - step.bounds.left) / step.bounds.width().toFloat()).coerceIn(0.05f, 0.95f)
+            val relY = ((step.tapY - step.bounds.top) / step.bounds.height().toFloat()).coerceIn(0.05f, 0.95f)
+            val x = (nodeRect.left + nodeRect.width() * relX)
+                .coerceIn(nodeRect.left + 1f, (nodeRect.right - 1f).coerceAtLeast(nodeRect.left + 1f))
+            val y = (nodeRect.top + nodeRect.height() * relY)
+                .coerceIn(nodeRect.top + 1f, (nodeRect.bottom - 1f).coerceAtLeast(nodeRect.top + 1f))
+            return PointF(x, y)
+        }
+        return PointF(nodeRect.exactCenterX(), nodeRect.exactCenterY())
+    }
+
+    private fun distanceToStep(node: AccessibilityNodeInfo, step: Step): Double {
+        val target = recordedTapPoint(step) ?: return distance(node, step.bounds)
+        val point = resolveTapPoint(step, node) ?: return distance(node, step.bounds)
+        return hypot((point.x - target.x).toDouble(), (point.y - target.y).toDouble())
     }
 
     private fun findTarget(step: Step): AccessibilityNodeInfo? {
@@ -555,19 +822,44 @@ class MacroService : AccessibilityService() {
         if (step.viewId.isNotEmpty()) {
             roots.forEach { candidates += it.findAccessibilityNodeInfosByViewId(step.viewId) }
         }
-        val needsTextSearch = step.text.isNotEmpty() && candidates.none { labelEquals(it, step.text) }
-        if (needsTextSearch) roots.forEach { candidates += it.findAccessibilityNodeInfosByText(step.text) }
-        if (candidates.isEmpty() && step.desc.isNotEmpty()) {
-            roots.forEach { root -> candidates += collect(root) { labelEquals(it, step.desc) } }
+        if (step.text.isNotEmpty() && candidates.none { nodeMatchesLabel(it, step.text) }) {
+            roots.forEach { candidates += it.findAccessibilityNodeInfosByText(step.text) }
         }
-        return candidates
-            .filter { it.isVisibleToUser }
-            .minByOrNull { node ->
-                var score = distance(node, step.bounds)
-                if (step.text.isNotEmpty() && !labelEquals(node, step.text)) score += 5000
-                if (step.desc.isNotEmpty() && !labelEquals(node, step.desc)) score += 2000
-                score
+        if (step.text.isNotEmpty() && candidates.none { nodeMatchesLabel(it, step.text) }) {
+            roots.forEach { root -> candidates += collect(root) { nodeMatchesLabel(it, step.text) } }
+        }
+        if (step.desc.isNotEmpty() && candidates.none { nodeMatchesLabel(it, step.desc) }) {
+            roots.forEach { root -> candidates += collect(root) { nodeMatchesLabel(it, step.desc) } }
+        }
+        if (candidates.isEmpty() && step.nodePath.isNotEmpty()) {
+            roots.forEach { root ->
+                nodeAtPath(root, step.nodePath)?.takeIf {
+                    it.isVisibleToUser &&
+                        (step.className.isEmpty() || it.className?.toString() == step.className)
+                }?.let(candidates::add)
             }
+        }
+        val visible = candidates.filter { it.isVisibleToUser }
+        if (visible.isEmpty()) return null
+
+        val best = visible.minByOrNull { node ->
+            var score = distanceToStep(node, step)
+            if (step.viewId.isNotEmpty() && node.viewIdResourceName != step.viewId) score += 1500.0
+            if (step.text.isNotEmpty() && !nodeMatchesLabel(node, step.text)) score += 6000.0
+            if (step.desc.isNotEmpty() && !nodeMatchesLabel(node, step.desc)) score += 3000.0
+            if (step.className.isNotEmpty() && node.className?.toString() != step.className) score += 500.0
+            if (step.nodePath.isNotEmpty() && buildNodePath(node) == step.nodePath) score -= 250.0
+            score
+        } ?: return null
+
+        // Avoid tapping a completely unrelated button if the recorded label isn't on screen yet.
+        val hasRecordedLabel = step.text.isNotEmpty() || step.desc.isNotEmpty()
+        val labelMatched = (step.text.isNotEmpty() && nodeMatchesLabel(best, step.text)) ||
+            (step.desc.isNotEmpty() && nodeMatchesLabel(best, step.desc))
+        if (hasRecordedLabel && !labelMatched && distanceToStep(best, step) > 120.0) {
+            return null
+        }
+        return best
     }
 
     private fun mentionsSearch(value: String?) = value?.contains("search", ignoreCase = true) == true
@@ -679,9 +971,14 @@ class MacroService : AccessibilityService() {
         return target?.performAction(action) == true
     }
 
-    private fun tap(x: Float, y: Float, long: Boolean, done: (Boolean) -> Unit) {
+    private fun tap(x: Float, y: Float, long: Boolean, holdMs: Long = 0L, done: (Boolean) -> Unit) {
         val path = Path().apply { moveTo(x.coerceAtLeast(1f), y.coerceAtLeast(1f)) }
-        gesture(GestureDescription.StrokeDescription(path, 0, if (long) 900L else 60L), done)
+        val duration = when {
+            holdMs > 0L -> holdMs.coerceIn(50L, MAX_HOLD_MS)
+            long -> 900L
+            else -> 60L
+        }
+        gesture(GestureDescription.StrokeDescription(path, 0, duration), done)
     }
 
     private fun swipe(step: Step, done: (Boolean) -> Unit) {
@@ -868,15 +1165,20 @@ class MacroService : AccessibilityService() {
             val search = !long && isSearchStep(step)
             // Search bars often have no stable label, so don't spend the full timeout looking before tapping.
             val giveUpAt = if (search) minOf(deadline, deadline - FIND_TIMEOUT_MS + 3000) else deadline
-            val node = if (step.hasIdentity) findTarget(step) else null
+            val node = if (step.hasIdentity || step.nodePath.isNotEmpty()) findTarget(step) else null
+            val fallbackPoint = recordedTapPoint(step)
             when {
                 node != null && search -> openSearch(step, node)
-                node != null -> clickNode(node, long) { advance(true) }
-                step.hasIdentity && now() < giveUpAt -> later(POLL_MS) { click(step, deadline, wentHome = true) }
+                node != null -> clickNode(step, node, long) { advance(true) }
+                (step.hasIdentity || step.nodePath.isNotEmpty()) && now() < giveUpAt ->
+                    later(POLL_MS) { click(step, deadline, wentHome = true) }
                 search -> openSearch(step, null)
-                step.bounds.isEmpty -> advance(false)
-                else -> tap(step.bounds.exactCenterX(), step.bounds.exactCenterY(), long) { ok ->
-                    advance(ok && !step.hasIdentity)
+                fallbackPoint == null -> advance(false)
+                else -> {
+                    bar.showTapIndicator(fallbackPoint.x, fallbackPoint.y, R.color.primary)
+                    tap(fallbackPoint.x, fallbackPoint.y, long, step.holdMs) { ok ->
+                        advance(ok && (!step.hasIdentity || step.hasTapPoint))
+                    }
                 }
             }
         }
@@ -887,16 +1189,21 @@ class MacroService : AccessibilityService() {
          * ready for typing.
          */
         private fun openSearch(step: Step, node: AccessibilityNodeInfo?) {
-            val point = node?.let(::tapPoint)
-                ?: step.bounds.takeIf { !it.isEmpty }?.let { PointF(it.exactCenterX(), it.exactCenterY()) }
+            val point = node?.let { resolveTapPoint(step, it) } ?: recordedTapPoint(step)
             val attempts = mutableListOf<(() -> Unit) -> Unit>()
-            if (point != null) attempts += { done -> tap(point.x, point.y, long = false) { done() } }
+            if (point != null) {
+                attempts += { done ->
+                    bar.showTapIndicator(point.x, point.y, R.color.primary)
+                    tap(point.x, point.y, long = false) { done() }
+                }
+            }
             if (node != null) attempts += { done -> performClickAction(node, long = false); done() }
             if (point != null) {
                 // A slightly longer press, a bit left of center, avoids the mic and camera icons on the bar.
                 val area = node?.let { n -> Rect().also { n.getBoundsInScreen(it) } } ?: step.bounds
                 val x = if (area.isEmpty) point.x else area.left + area.width() * 0.3f
                 attempts += { done ->
+                    bar.showTapIndicator(x, point.y, R.color.primary)
                     val path = Path().apply { moveTo(x, point.y) }
                     gesture(GestureDescription.StrokeDescription(path, 0, 180L)) { done() }
                 }
@@ -929,17 +1236,19 @@ class MacroService : AccessibilityService() {
         }
 
         /**
-         * Taps like a real finger first. Some controls (Google's search bar, for one) accept the accessibility
-         * "click" command and then do nothing, but always respond to a real touch.
+         * Taps like a real finger first at the exact recorded spot on the element. Some controls
+         * (Google's search bar, for one) accept the accessibility "click" command and then do nothing,
+         * but always respond to a real touch.
          */
-        private fun clickNode(node: AccessibilityNodeInfo, long: Boolean, done: () -> Unit) {
-            val point = tapPoint(node)
+        private fun clickNode(step: Step?, node: AccessibilityNodeInfo, long: Boolean, done: () -> Unit) {
+            val point = if (step != null) resolveTapPoint(step, node) else tapPoint(node)
             if (point == null) {
                 performClickAction(node, long)
                 done()
                 return
             }
-            tap(point.x, point.y, long) { ok ->
+            bar.showTapIndicator(point.x, point.y, R.color.primary)
+            tap(point.x, point.y, long, step?.holdMs ?: 0L) { ok ->
                 if (!ok) performClickAction(node, long)
                 done()
             }
@@ -959,7 +1268,7 @@ class MacroService : AccessibilityService() {
                 !triedOpening && now() > deadline - FIND_TIMEOUT_MS + 2500 -> {
                     val bar = findSearchBar(step.pkg)
                     when {
-                        bar != null -> clickNode(bar, long = false) { later(1200) { type(step, deadline + 3000, true) } }
+                        bar != null -> clickNode(null, bar, long = false) { later(1200) { type(step, deadline + 3000, true) } }
                         canOpenGoogleSearch(step.pkg) -> {
                             openGoogleSearch()
                             later(1500) { type(step, deadline + 3000, true) }

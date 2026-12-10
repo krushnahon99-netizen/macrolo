@@ -16,7 +16,7 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
    - **Back**: use this instead of the back swipe gesture.
    - **Enter**: the keyboard's search/send/go key (Android 11+).
    - **Wait**: adds a 2 second pause. Tap it more than once for a longer pause.
-   - **Tap**: use this when tapping something doesn't increase the step count (some search bars do this). Press **Tap**, then touch the spot. Replay records it and performs the tap for you.
+   - **Tap**: toggles **Exact Tap Mode** (`Tap ON`). While enabled, every tap or long-press anywhere on screen records **both** the UI element underneath and the exact `(x, y)` spot and press duration, flashes a red ring to confirm, and passes the real touch straight through to the app (swipes pass through too). Tap **Tap ON** again to turn it off.
    - **Stop**: saves the task.
 4. Give the task a name.
 
@@ -46,8 +46,10 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 
 ## How it works
 
-- Taps are matched by the button's ID and label, not just its position. This means replay still works when a screen loads slowly or the layout moves a little. If no match is found within 8 seconds, Replay taps the original screen position instead.
-- Taps are performed like a real finger touch, which works even on controls that ignore Android's accessibility "click" command, like Google's search bar.
+- Taps are matched by the button's ID, text, description (including child icons/labels), tree path, and screen position, so Replay picks the right control even when multiple identical buttons appear on screen.
+- When exact coordinates are recorded (in Exact Tap Mode), Replay preserves both the element and your exact relative spot inside it — tapping the exact pixel when the layout is unchanged, or the same relative spot on the element if it shifted slightly, and falling back to scaled screen coordinates when no UI element exists (like games, maps, or canvases).
+- A brief tap ring flashes on screen when recording in Exact Tap Mode (red) and when replaying taps (blue) so you can see the exact spot being tapped.
+- Taps are performed like a real finger touch (including exact long-press durations), which works even on controls that ignore Android's accessibility "click" command, like Google's search bar.
 - Taps on Home screen app icons are turned into a direct **Open app** step, so it doesn't matter where the icon is. Taps on widgets, like the Google search bar, are kept as real taps on the Home screen.
 - Each run starts from the Home screen, and apps are opened fresh so every run begins in the same state.
 

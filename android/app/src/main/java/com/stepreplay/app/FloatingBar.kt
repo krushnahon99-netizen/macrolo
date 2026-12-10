@@ -2,27 +2,36 @@ package com.stepreplay.app
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import kotlin.math.hypot
 
 /** Small draggable control bar drawn above other apps while recording or playing. */
 class FloatingBar(private val context: Context) {
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val density = context.resources.displayMetrics.density
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var root: View? = null
     private var rootParams: WindowManager.LayoutParams? = null
     private var statusView: TextView? = null
     private var catcher: View? = null
+    private var catcherParams: WindowManager.LayoutParams? = null
+    private var tapIndicator: View? = null
 
     private fun px(dp: Int) = (dp * density).toInt()
     private fun color(id: Int) = ContextCompat.getColor(context, id)
@@ -96,7 +105,12 @@ class FloatingBar(private val context: Context) {
                 minHeight = px(36)
                 setPadding(chipPadding, px(6), chipPadding, px(6))
                 background = GradientDrawable().apply {
-                    setColor(if (name == "Stop") color(R.color.record) else color(R.color.chip))
+                    val chipColor = when (name) {
+                        "Stop" -> color(R.color.record)
+                        "Tap ON" -> color(R.color.primary)
+                        else -> color(R.color.chip)
+                    }
+                    setColor(chipColor)
                     cornerRadius = px(18).toFloat()
                 }
                 layoutParams = LinearLayout.LayoutParams(
@@ -169,15 +183,132 @@ class FloatingBar(private val context: Context) {
         )
         windowManager.addView(layer, params)
         catcher = layer
+        catcherParams = params
     }
 
-    private fun hideTapCatcher() {
+    /**
+     * Transparent full-screen touch catcher kept behind the floating bar so every tap, long-press,
+     * or swipe is captured with exact screen coordinates while the floating bar stays clickable.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    fun showContinuousTapCatcher(
+        onTap: (x: Float, y: Float, holdMs: Long) -> Unit,
+        onSwipe: (x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) -> Unit,
+    ) {
+        hideTapCatcher()
+        var downX = 0f
+        var downY = 0f
+        var downTime = 0L
+        val layer = FrameLayout(context).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+        layer.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    downTime = event.downTime
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val upX = event.rawX
+                    val upY = event.rawY
+                    val duration = (event.eventTime - downTime).coerceAtLeast(1L)
+                    val dist = hypot((upX - downX).toDouble(), (upY - downY).toDouble()).toFloat()
+                    if (dist > touchSlop * 2f) {
+                        onSwipe(downX, downY, upX, upY, duration)
+                    } else {
+                        onTap(upX, upY, duration)
+                    }
+                    true
+                }
+                else -> true
+            }
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        )
+        windowManager.addView(layer, params)
+        catcher = layer
+        catcherParams = params
+        // Re-attach the floating bar above the catcher so its buttons remain tappable.
+        val barView = root
+        val barParams = rootParams
+        if (barView != null && barParams != null) {
+            runCatching {
+                windowManager.removeView(barView)
+                windowManager.addView(barView, barParams)
+            }
+        }
+    }
+
+    /** Temporarily lets injected taps/swipes pass through the continuous catcher to the app below. */
+    fun setCatcherPassThrough(enabled: Boolean) {
+        val view = catcher ?: return
+        val params = catcherParams ?: return
+        val flags = if (enabled) {
+            params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        if (flags == params.flags) return
+        params.flags = flags
+        runCatching { windowManager.updateViewLayout(view, params) }
+    }
+
+    /** Briefly flashes a non-touchable ring at (x, y) to confirm the exact tapped spot on screen. */
+    fun showTapIndicator(x: Float, y: Float, colorRes: Int) {
+        hideTapIndicator()
+        val size = px(36)
+        val ring = View(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(60, Color.red(color(colorRes)), Color.green(color(colorRes)), Color.blue(color(colorRes))))
+                setStroke(px(3), color(colorRes))
+            }
+        }
+        val params = WindowManager.LayoutParams(
+            size,
+            size,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            this.x = (x - size / 2f).toInt()
+            this.y = (y - size / 2f).toInt()
+        }
+        runCatching { windowManager.addView(ring, params) }.onSuccess {
+            tapIndicator = ring
+            mainHandler.postDelayed({
+                if (tapIndicator === ring) hideTapIndicator()
+            }, 320)
+        }
+    }
+
+    private fun hideTapIndicator() {
+        tapIndicator?.let { runCatching { windowManager.removeView(it) } }
+        tapIndicator = null
+    }
+
+    fun hideTapCatcher() {
         catcher?.let { runCatching { windowManager.removeView(it) } }
         catcher = null
+        catcherParams = null
     }
 
     fun hide() {
         hideTapCatcher()
+        hideTapIndicator()
         root?.let { runCatching { windowManager.removeView(it) } }
         root = null
         rootParams = null

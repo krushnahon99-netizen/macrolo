@@ -1,0 +1,65 @@
+name: Build Replay APK
+
+on:
+  push:
+    branches:
+      - main
+      - 'v0/**'
+    paths:
+      - 'android/**'
+      - '!android/release/Replay.apk'
+      - '.github/workflows/build-apk.yml'
+  pull_request:
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build signed release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Stage Replay.apk
+        run: |
+          mkdir -p android/release
+          cp android/app/build/outputs/apk/release/app-release.apk android/release/Replay.apk
+
+      - name: Upload Replay.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Replay-apk
+          path: android/release/Replay.apk
+          retention-days: 30
+
+      - name: Update android/release/Replay.apk on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet android/release/Replay.apk; then
+            git add android/release/Replay.apk
+            git commit -m "Update Replay.apk [skip ci]"
+            git push
+          fi
