@@ -38,10 +38,11 @@ class FloatingBar(private val context: Context) {
 
     fun show(dotColor: Int, status: String, alignEnd: Boolean, actions: List<Pair<String, () -> Unit>>) {
         hide()
+        val compact = actions.size > 4
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(12), px(6), px(6), px(6))
+            setPadding(px(if (compact) 8 else 12), px(5), px(5), px(5))
             background = GradientDrawable().apply {
                 setColor(color(R.color.ink))
                 cornerRadius = px(26).toFloat()
@@ -53,14 +54,16 @@ class FloatingBar(private val context: Context) {
                 shape = GradientDrawable.OVAL
                 setColor(dotColor)
             }
-            layoutParams = LinearLayout.LayoutParams(px(10), px(10)).apply { marginEnd = px(8) }
+            layoutParams = LinearLayout.LayoutParams(px(8), px(8)).apply { marginEnd = px(6) }
         })
         val label = TextView(context).apply {
             text = status
             setTextColor(color(R.color.on_ink))
-            textSize = 13f
+            textSize = if (compact) 11.5f else 13f
+            maxLines = 1
+            isSingleLine = true
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, px(6), 0)
+            setPadding(0, 0, px(if (compact) 3 else 6), 0)
         }
         bar.addView(label)
         addActions(bar, actions)
@@ -73,7 +76,7 @@ class FloatingBar(private val context: Context) {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or if (alignEnd) Gravity.END else Gravity.START
-            x = px(12)
+            x = px(8)
             y = px(96)
         }
         enableDragging(bar, params, alignEnd)
@@ -91,19 +94,23 @@ class FloatingBar(private val context: Context) {
     }
 
     private fun addActions(bar: LinearLayout, actions: List<Pair<String, () -> Unit>>) {
+        val compact = actions.size > 4
         val chipPadding = when {
-            actions.size > 5 -> px(7)
-            actions.size > 4 -> px(9)
+            actions.size > 5 -> px(6)
+            actions.size > 4 -> px(8)
             else -> px(12)
         }
+        val chipMargin = if (compact) px(3) else px(4)
         actions.forEach { (name, action) ->
             bar.addView(TextView(context).apply {
                 text = name
                 setTextColor(color(R.color.on_ink))
-                textSize = 13f
+                textSize = if (compact) 11.5f else 13f
+                maxLines = 1
+                isSingleLine = true
                 gravity = Gravity.CENTER
-                minHeight = px(36)
-                setPadding(chipPadding, px(6), chipPadding, px(6))
+                minHeight = px(32)
+                setPadding(chipPadding, px(5), chipPadding, px(5))
                 background = GradientDrawable().apply {
                     val chipColor = when (name) {
                         "Stop" -> color(R.color.record)
@@ -111,12 +118,12 @@ class FloatingBar(private val context: Context) {
                         else -> color(R.color.chip)
                     }
                     setColor(chipColor)
-                    cornerRadius = px(18).toFloat()
+                    cornerRadius = px(16).toFloat()
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { marginStart = px(4) }
+                ).apply { marginStart = chipMargin }
                 setOnClickListener { action() }
             })
         }
