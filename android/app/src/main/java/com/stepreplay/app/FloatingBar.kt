@@ -10,6 +10,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -20,6 +21,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import kotlin.math.hypot
+
+/** How long the bar and touch layer stay see-through after the last injected touch is done. */
+private const val PASS_THROUGH_GRACE_MS = 120L
 
 /** Small draggable control bar drawn above other apps while recording or playing. */
 class FloatingBar(private val context: Context) {
@@ -35,6 +39,14 @@ class FloatingBar(private val context: Context) {
     private var tapIndicator: View? = null
     private var capture: View? = null
     private var captureParams: WindowManager.LayoutParams? = null
+    /** Injected touches on their way. The layers stay see-through until the last one is done. */
+    private var passHolds = 0
+    /** Changes with every new hold, so only the latest release turns the layers back on. */
+    private var passGeneration = 0
+    /** Changes in [hide], so a touch that finishes after the bar was taken down can't release a newer hold. */
+    private var passSession = 0
+    private var passing = false
+    private var passingSince = 0L
 
     private fun px(dp: Int) = (dp * density).toInt()
 
@@ -155,11 +167,43 @@ class FloatingBar(private val context: Context) {
         statusView?.text = status
     }
 
-    /** While true, touches (including injected taps) go straight through the bar and touch layer to the app below. */
-    fun setPassThrough(enabled: Boolean) {
-        setTouchable(root, rootParams, !enabled)
-        setTouchable(capture, captureParams, !enabled)
+    /**
+     * Lets touches, injected ones included, go straight through the bar and touch layer to the app below until the
+     * returned hold is released. Android applies this a moment later, so a touch should only be sent once
+     * [passThroughAge] is long enough.
+     */
+    fun holdPassThrough(): Int {
+        passHolds++
+        passGeneration++
+        if (!passing) {
+            passing = true
+            passingSince = SystemClock.uptimeMillis()
+            setTouchable(root, rootParams, false)
+            setTouchable(capture, captureParams, false)
+        }
+        return passSession
     }
+
+    /**
+     * Ends one hold from [holdPassThrough]. The layers catch touches again a moment after the last hold ends, so the
+     * tail of a touch that is still being delivered doesn't land on them.
+     */
+    fun releasePassThrough(session: Int) {
+        if (session != passSession || passHolds == 0) return
+        passHolds--
+        if (passHolds > 0) return
+        val generation = passGeneration
+        mainHandler.postDelayed({
+            if (session == passSession && generation == passGeneration && passHolds == 0 && passing) {
+                passing = false
+                setTouchable(root, rootParams, true)
+                setTouchable(capture, captureParams, true)
+            }
+        }, PASS_THROUGH_GRACE_MS)
+    }
+
+    /** How long the layers have been see-through, or 0 when they catch touches. */
+    val passThroughAge: Long get() = if (passing) SystemClock.uptimeMillis() - passingSince else 0L
 
     private fun setTouchable(view: View?, params: WindowManager.LayoutParams?, touchable: Boolean) {
         if (view == null || params == null) return
@@ -177,11 +221,11 @@ class FloatingBar(private val context: Context) {
 
     /**
      * Covers the screen with a see-through layer that catches every touch and reports it once the finger lifts:
-     * the path it took (in screen pixels) and how long it lasted. The bar stays on top so its buttons keep working.
-     * A touch with a second finger is dropped.
+     * the path it took (in screen pixels), how long it lasted and when it began (uptime). The bar stays on top so its
+     * buttons keep working. A touch with a second finger is dropped.
      */
     @SuppressLint("ClickableViewAccessibility")
-    fun showTouchCapture(onTouch: (List<PointF>, Long) -> Unit) {
+    fun showTouchCapture(onTouch: (path: List<PointF>, durationMs: Long, downAt: Long) -> Unit) {
         hideTouchCapture()
         val points = mutableListOf<PointF>()
         var downAt = 0L
@@ -192,7 +236,7 @@ class FloatingBar(private val context: Context) {
                 MotionEvent.ACTION_DOWN -> {
                     points.clear()
                     points += PointF(event.rawX, event.rawY)
-                    downAt = event.eventTime
+                    downAt = event.downTime
                 }
                 MotionEvent.ACTION_MOVE -> if (points.isNotEmpty()) {
                     val last = points.last()
@@ -204,19 +248,22 @@ class FloatingBar(private val context: Context) {
                     points += PointF(event.rawX, event.rawY)
                     val path = points.toList()
                     points.clear()
-                    onTouch(path, event.eventTime - downAt)
+                    onTouch(path, event.eventTime - downAt, downAt)
                 }
                 MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> points.clear()
             }
             true
         }
+        // A layer put up while a touch is being sent must let that touch through too.
+        val passFlag = if (passing) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                passFlag,
             PixelFormat.TRANSLUCENT,
         ).apply { gravity = Gravity.TOP or Gravity.START }.fillCutout()
         windowManager.addView(layer, params)
@@ -346,6 +393,9 @@ class FloatingBar(private val context: Context) {
         root = null
         rootParams = null
         statusView = null
+        passSession++
+        passHolds = 0
+        passing = false
     }
 
     @SuppressLint("ClickableViewAccessibility")

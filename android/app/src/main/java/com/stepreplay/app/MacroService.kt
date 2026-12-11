@@ -76,6 +76,24 @@ class MacroService : AccessibilityService() {
         private const val TAP_MS = 80L
         /** A tap this soon after a tap on the same thing is a repeat (a double tap, or a tap on a slow screen). */
         private const val REPEAT_TAP_MS = 1500L
+        /** How long the bar and full-screen touch layer are see-through before a touch caught while recording is sent on. */
+        private const val RECORD_SETTLE_MS = 150L
+        /** The same wait while a task runs, when only the small bar is on screen. */
+        private const val PLAY_SETTLE_MS = 60L
+        /**
+         * A touch caught this soon after Replay sent one, on the same spot, is that touch landing back on the touch
+         * layer (it wasn't see-through yet), not a new tap.
+         */
+        private const val ECHO_WINDOW_MS = 500L
+        private const val ECHO_SLOP_PX = 3f
+        /** Each new try at sending a touch that landed back on the layer waits this much longer. */
+        private const val ECHO_RESEND_MS = 250L
+        private const val MAX_ECHO_RESENDS = 4
+        /** Turns the layers back on if Android never reports a sent touch as done. */
+        private const val GESTURE_FAILSAFE_MS = 2000L
+        /** In tasks recorded before 1.13, a tap this soon after the last one, on the same spot, is a copy of it. */
+        private const val ECHO_BURST_MS = 600L
+        private const val ECHO_BURST_SLOP_PX = 2f
 private const val TAP_REACTION_MS = 1200L
 private const val TAP_REACTION_POLL_MS = 150L
 /** Words phones put on the second copy of an app: "(Clone)", "Dual", "Parallel", "Twin", "Work", "(2)". */
@@ -120,6 +138,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private var ignoreTextUntil = 0L
     private var ignoreScrollUntil = 0L
     private var player: Player? = null
+
+    /** A touch caught while recording and sent on to the app, kept briefly in case it lands back on the touch layer. */
+    private class SentTouch(val path: Path, val start: PointF, val durationMs: Long, val isTap: Boolean, val long: Boolean) {
+        var sentAt = 0L
+        var resends = 0
+    }
+    private val sentTouches = mutableListOf<SentTouch>()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -167,6 +192,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         if (mode != Mode.IDLE) return
         refreshPackageSets()
         recorded.clear()
+        sentTouches.clear()
         currentPkg = ""
         keyboardTop = null
         warnedPassword = false
@@ -298,6 +324,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
         mode = Mode.IDLE
         bar.hide()
+        sentTouches.clear()
         while (recorded.isNotEmpty() &&
             (recorded.last().pkg in launcherPkgs || recorded.last().type == StepType.HOME)
         ) {
@@ -310,7 +337,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             return
         }
         val name = "Task " + DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date())
-        val macro = Macro(UUID.randomUUID().toString(), name, recorded.toMutableList())
+        val macro = Macro(UUID.randomUUID().toString(), name, recorded.toMutableList(), recorder = Macro.RECORDER_VERSION)
         MacroStore.upsert(this, macro)
         openMainScreen(macro.id)
     }
@@ -414,9 +441,15 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         onWindowsChanged()
     }
 
-    private fun onCapturedTouch(points: List<PointF>, durationMs: Long) {
+    private fun onCapturedTouch(points: List<PointF>, durationMs: Long, downAt: Long) {
         if (mode != Mode.RECORDING || points.isEmpty()) return
         val start = points.first()
+        // One of Replay's own sent touches caught by its layer: the app never got it, so it is sent again instead of
+        // being recorded as another tap.
+        echoOf(start, downAt)?.let {
+            resend(it)
+            return
+        }
         val slop = ViewConfiguration.get(this).scaledTouchSlop * 2f
         if (points.any { hypot(it.x - start.x, it.y - start.y) > slop }) {
             // Scrolls record themselves from the list that moved, so a swipe only needs to reach the app.
@@ -455,7 +488,49 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         addStep(step)
         bar.showTapIndicator(x, y, R.color.record)
         ignoreClicksUntil = lastClickTime + recordedHold + 1000L
-        tap(x, y, long = long, holdMs = recordedHold) { }
+        passOn(
+            tapPath(x, y), PointF(x.coerceAtLeast(1f), y.coerceAtLeast(1f)), tapDuration(long, recordedHold),
+            isTap = true, long = long,
+        )
+    }
+
+    /** Sends a touch caught while recording on to the app, remembering it in case it lands back on the touch layer. */
+    private fun passOn(path: Path, start: PointF, durationMs: Long, isTap: Boolean, long: Boolean = false) {
+        val now = SystemClock.uptimeMillis()
+        sentTouches.removeAll { it.sentAt > 0L && now - it.sentAt > it.durationMs + ECHO_WINDOW_MS + 1000L }
+        val touch = SentTouch(path, start, durationMs, isTap, long)
+        sentTouches += touch
+        send(touch)
+    }
+
+    private fun send(touch: SentTouch) {
+        gesture(
+            GestureDescription.StrokeDescription(touch.path, 0, touch.durationMs),
+            onSend = { touch.sentAt = SystemClock.uptimeMillis() },
+        ) { }
+    }
+
+    /** The sent touch that a touch starting at [start] at [downAt] is a copy of, if it is one of Replay's own. */
+    private fun echoOf(start: PointF, downAt: Long): SentTouch? = sentTouches.lastOrNull {
+        it.sentAt > 0L && downAt >= it.sentAt - 50L && downAt <= it.sentAt + ECHO_WINDOW_MS &&
+            hypot(start.x - it.start.x, start.y - it.start.y) <= ECHO_SLOP_PX
+    }
+
+    /**
+     * Sends a touch again after it landed on Replay's own layer, waiting longer each time for the layer to turn
+     * see-through. If it keeps coming back, a tap is pressed with Android's accessibility click instead.
+     */
+    private fun resend(touch: SentTouch) {
+        touch.sentAt = 0L
+        if (touch.resends >= MAX_ECHO_RESENDS) {
+            sentTouches.remove(touch)
+            if (touch.isTap) {
+                touchedNode(touch.start.x.toInt(), touch.start.y.toInt())?.let { performClickAction(it, touch.long) }
+            }
+            return
+        }
+        touch.resends++
+        handler.postDelayed({ if (mode == Mode.RECORDING) send(touch) }, ECHO_RESEND_MS * touch.resends)
     }
 
     private fun activeWindowPkg(x: Int, y: Int): String {
@@ -490,13 +565,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     private fun forwardSwipe(points: List<PointF>, durationMs: Long) {
         val screen = screenRect()
+        val onScreen = points.map { p -> PointF(p.x.coerceIn(1f, screen.width() - 1f), p.y.coerceIn(1f, screen.height() - 1f)) }
         val path = Path()
-        points.forEachIndexed { i, p ->
-            val x = p.x.coerceIn(1f, screen.width() - 1f)
-            val y = p.y.coerceIn(1f, screen.height() - 1f)
-            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-        }
-        gesture(GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(100L, 5000L))) { }
+        onScreen.forEachIndexed { i, p -> if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y) }
+        passOn(path, onScreen.first(), durationMs.coerceIn(100L, 5000L), isTap = false)
     }
 
     /** Keeps the touch layer off the keyboard so typing goes straight to it, and notes when the keyboard opens or closes. */
@@ -1422,9 +1494,37 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         if (mode != Mode.IDLE || macro.steps.isEmpty()) return
         refreshPackageSets()
         mode = Mode.PLAYING
-        player = Player(macro.copy(steps = withoutStrayGoogle(macro.steps).toMutableList())).also { it.start() }
+        val steps = withoutEchoBursts(withoutStrayGoogle(macro.steps), macro.recorder)
+        player = Player(macro.copy(steps = steps.toMutableList())).also { it.start() }
         notifyListeners()
     }
+
+    /**
+     * Tasks recorded before 1.13 can hold copies of one tap: the tap Replay sent on to the app sometimes landed back on
+     * its own touch layer and was recorded again, often several times in a row. A copy sits on the very same spot a
+     * split second after the tap before it, which a finger never does, so it is left out and its pause given to the
+     * next step.
+     */
+    private fun withoutEchoBursts(steps: List<Step>, recorder: Int): List<Step> {
+        if (recorder >= Macro.ECHO_FREE_RECORDER) return steps
+        val kept = mutableListOf<Step>()
+        var carriedDelay = 0L
+        steps.forEachIndexed { i, step ->
+            val prev = steps.getOrNull(i - 1)
+            if (prev != null && isEchoCopy(step, prev)) {
+                carriedDelay += step.delayMs
+            } else {
+                kept += if (carriedDelay > 0L) step.copy(delayMs = step.delayMs + carriedDelay) else step
+                carriedDelay = 0L
+            }
+        }
+        return kept
+    }
+
+    private fun isEchoCopy(step: Step, prev: Step): Boolean =
+        (step.type == StepType.CLICK || step.type == StepType.LONG_CLICK) && step.type == prev.type &&
+            step.hasTapPoint && prev.hasTapPoint && step.delayMs < prev.holdMs + ECHO_BURST_MS &&
+            abs(step.tapX - prev.tapX) <= ECHO_BURST_SLOP_PX && abs(step.tapY - prev.tapY) <= ECHO_BURST_SLOP_PX
 
     /**
      * Tasks recorded before 1.5 can start with "Open Google" that came from the home screen's Google feed, not from
@@ -1919,6 +2019,18 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private fun scrollables(pkg: String): List<AccessibilityNodeInfo> =
         rootsFor(pkg).flatMap { root -> collect(root) { it.isScrollable && it.isVisibleToUser } }
 
+    /** True for a node on a web page: Chrome and Android WebViews put the page under an "android.webkit.WebView". */
+    private fun isWebContent(node: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 60) {
+            if (current.className?.toString() == "android.webkit.WebView") return true
+            current = current.parent
+            depth++
+        }
+        return false
+    }
+
     /**
      * The list a recorded scroll moved. A list with a different ID, or one in a different part of the screen,
      * belongs to another screen, and scrolling it would do the wrong thing.
@@ -1936,21 +2048,33 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             .minByOrNull { distance(it, step.bounds) }
     }
 
-    private fun gesture(stroke: GestureDescription.StrokeDescription, done: (Boolean) -> Unit) {
+    private fun gesture(
+        stroke: GestureDescription.StrokeDescription,
+        onSend: () -> Unit = {},
+        done: (Boolean) -> Unit,
+    ) {
         val description = GestureDescription.Builder().addStroke(stroke).build()
-        // Injected touches hit our floating bar like real fingers do, so let them pass through it.
-        bar.setPassThrough(true)
-        handler.postDelayed({
-            val finish = { ok: Boolean ->
-                bar.setPassThrough(false)
+        // Injected touches hit our floating bar and touch layer like real fingers do, so they are made see-through
+        // first. Android applies that a moment later, and a touch sent sooner lands back on them, so it waits until
+        // they have been see-through long enough. The full-screen layer used while recording needs the longer wait.
+        val hold = bar.holdPassThrough()
+        val settle = if (bar.isCapturing) RECORD_SETTLE_MS else PLAY_SETTLE_MS
+        var finished = false
+        val finish: (Boolean) -> Unit = { ok ->
+            if (!finished) {
+                finished = true
+                bar.releasePassThrough(hold)
                 done(ok)
             }
+        }
+        handler.postDelayed({
+            onSend()
             val accepted = dispatchGesture(description, object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) = finish(true)
                 override fun onCancelled(gestureDescription: GestureDescription?) = finish(false)
             }, null)
-            if (!accepted) finish(false)
-        }, 60)
+            if (accepted) handler.postDelayed({ finish(false) }, stroke.duration + GESTURE_FAILSAFE_MS) else finish(false)
+        }, (settle - bar.passThroughAge).coerceAtLeast(0L))
     }
 
     private fun screenRect(): Rect {
@@ -1979,14 +2103,16 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         return target?.performAction(action) == true
     }
 
+    private fun tapPath(x: Float, y: Float) = Path().apply { moveTo(x.coerceAtLeast(1f), y.coerceAtLeast(1f)) }
+
+    private fun tapDuration(long: Boolean, holdMs: Long): Long = when {
+        holdMs > 0L -> holdMs.coerceIn(50L, MAX_HOLD_MS)
+        long -> 900L
+        else -> TAP_MS
+    }
+
     private fun tap(x: Float, y: Float, long: Boolean, holdMs: Long = 0L, done: (Boolean) -> Unit) {
-        val path = Path().apply { moveTo(x.coerceAtLeast(1f), y.coerceAtLeast(1f)) }
-        val duration = when {
-            holdMs > 0L -> holdMs.coerceIn(50L, MAX_HOLD_MS)
-            long -> 900L
-            else -> TAP_MS
-        }
-        gesture(GestureDescription.StrokeDescription(path, 0, duration), done)
+        gesture(GestureDescription.StrokeDescription(tapPath(x, y), 0, tapDuration(long, holdMs)), done = done)
     }
 
     private fun swipe(step: Step, done: (Boolean) -> Unit) {
@@ -2005,7 +2131,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             val to = area.top + area.height() * if (step.forward) 0.25f else 0.75f
             path.moveTo(x, from); path.lineTo(x, to)
         }
-        gesture(GestureDescription.StrokeDescription(path, 0, 350L), done)
+        gesture(GestureDescription.StrokeDescription(path, 0, 350L), done = done)
     }
 
     private inner class Player(private val macro: Macro) {
@@ -2620,7 +2746,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
         private fun seek(step: Step, deadline: Long) {
             val list = seekList(step)
-            if (list == null) {
+            // Scrolling a whole web page for a button that isn't there (often a repeated tap on a button the first tap
+            // already replaced) only sends the page flying up and down. On a web page Replay scrolls to look for an
+            // element only when the recording scrolled to reach it.
+            if (list == null || (isWebContent(list) && !seekSoon && !scrolledToReach())) {
                 seekDone = true
                 later(pollMs()) { click(step, deadline, wentHome = true) }
                 return
@@ -2642,6 +2771,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 }
             }
         }
+
+        /** True when the recording scrolled right before the current step, apart from pauses. */
+        private fun scrolledToReach(): Boolean =
+            macro.steps.take(index).lastOrNull { it.type != StepType.WAIT }?.type == StepType.SCROLL
 
         /** The list the element was in: the one around its recorded spot, otherwise the largest one on screen. */
         private fun seekList(step: Step): AccessibilityNodeInfo? {

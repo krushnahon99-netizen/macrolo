@@ -16,7 +16,7 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
    - **Back**: use this instead of the back swipe gesture.
    - **Enter**: the keyboard's search/send/go key (Android 11+).
    - **Wait**: adds a 2 second pause. Tap it more than once for a longer pause.
-   - **Tap** (on by default, shown in blue): every tap or long-press is caught where you touch it, recording **both** the UI element underneath and the exact `(x, y)` spot and press duration, flashes a red ring to confirm, and passes the touch on to the app. This records taps Android never reports, like Google search suggestions and search results. Swipes and scrolls are passed on too, a moment after you lift your finger. It is turned on again at the start of every recording. Turn it off only if an app needs drag, pinch, or drawing gestures. If an app then reports a tap without saying what was pressed, Replay turns **Tap** back on and tells you to do that tap again.
+   - **Tap** (on by default, shown in blue): every tap or long-press is caught where you touch it, recording **both** the UI element underneath and the exact `(x, y)` spot and press duration, flashes a red ring to confirm, and passes the touch on to the app. This records taps Android never reports, like Google search suggestions and search results. Swipes and scrolls are passed on too, a moment after you lift your finger. Each tap is recorded once: if the touch Replay passes on lands back on its own layer instead of the app, Replay sends it again rather than counting it as another tap. It is turned on again at the start of every recording. Turn it off only if an app needs drag, pinch, or drawing gestures. If an app then reports a tap without saying what was pressed, Replay turns **Tap** back on and tells you to do that tap again.
    - **Stop**: saves the task.
 4. Give the task a name.
 
@@ -65,6 +65,8 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 - A brief tap ring flashes on screen when recording (red) and when replaying taps (blue) so you can see the exact spot being tapped.
 - Taps are performed like a real finger touch (including exact long-press durations), which works even on controls that ignore Android's accessibility "click" command, like Google's search bar.
 - Lists that move on their own (when a screen opens, the keyboard appears, or a tap changes the content) are not recorded as scrolls. When a task runs, a scroll only moves the same list it was recorded on. If that list isn't on screen, the step is skipped rather than scrolling something else.
+- On web pages, Replay only scrolls to look for a button when the recording scrolled to reach it. A button that isn't on the page (often a repeated tap on a button the first tap already replaced) is waited for, then skipped, instead of scrolling the whole page up and down.
+- Tasks recorded with Replay 1.12 or earlier can contain extra copies of a tap, recorded a split second apart on the very same spot. Those copies are skipped when the task runs, so it may show fewer steps than the step list. Taps you repeated yourself (because the page didn't react) are kept, so recording such a task again gives the cleanest result.
 - Taps on Home screen app icons are turned into a direct **Open app** step, so it doesn't matter where the icon is. Taps on widgets, like the Google search bar, are kept as real taps on the Home screen.
 - Each run starts from the Home screen, and apps are opened fresh so every run begins in the same state.
 

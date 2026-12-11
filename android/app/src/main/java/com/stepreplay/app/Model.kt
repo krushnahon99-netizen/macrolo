@@ -178,6 +178,8 @@ data class Macro(
     val createdAt: Long = System.currentTimeMillis(),
     /** How fast steps follow each other: 1 to 6 times the recorded pace, or [Speed.MAX]. */
     var speed: Int = 1,
+    /** Which recorder saved the steps ([RECORDER_VERSION] at the time), so older tasks can be replayed accordingly. */
+    val recorder: Int = 1,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -185,9 +187,15 @@ data class Macro(
         .put("repeat", repeat)
         .put("speed", speed)
         .put("createdAt", createdAt)
+        .put("recorder", recorder)
         .put("steps", JSONArray().also { arr -> steps.forEach { arr.put(it.toJson()) } })
 
     companion object {
+        /** Goes up when the recorder changes what it saves. Tasks saved before it was tracked count as 1. */
+        const val RECORDER_VERSION = 2
+        /** The first recorder (Replay 1.13) that never saved copies of the taps it passed on to the app. */
+        const val ECHO_FREE_RECORDER = 2
+
         fun fromJson(o: JSONObject): Macro {
             val arr = o.optJSONArray("steps") ?: JSONArray()
             return Macro(
@@ -197,6 +205,7 @@ data class Macro(
                 repeat = o.optInt("repeat", 1),
                 createdAt = o.optLong("createdAt", System.currentTimeMillis()),
                 speed = o.optInt("speed", 1).takeIf { it in Speed.CHOICES } ?: 1,
+                recorder = o.optInt("recorder", 1),
             )
         }
     }
