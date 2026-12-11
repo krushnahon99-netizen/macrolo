@@ -56,6 +56,10 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 
 - Taps are matched by the button's ID, text, description (including child icons/labels), tree path, link destination, and screen position, so Replay picks the right control even when multiple identical buttons appear on screen.
 - When exact coordinates are recorded, Replay preserves both the element and your exact relative spot inside it — tapping the exact pixel when the layout is unchanged, or the same relative spot on the element if it shifted slightly, and falling back to scaled screen coordinates when no UI element exists (like games, maps, or canvases).
+- Before each tap, Replay waits until the element stops moving (a screen sliding in, a list loading) and checks that nothing is drawn over that spot, like a bottom bar, a floating button, the keyboard, or a dialog. If something is, it taps a free part of the element or brings it into view instead of pressing what's on top.
+- Taps recorded only by position are repeated at that exact pixel, never moved to the center of a nearby button.
+- **Press Enter** uses the keyboard's own Search/Go/Send key directly on Android 13+, so no key has to be found on screen. If Replay ever has to guess the key's position and a system menu (like "Choose input method") opens by mistake, it closes it so the rest of the task keeps running.
+- On phones with cloned apps (App Cloner, Dual Apps), when Android asks which copy to open, Replay picks the copy whose icon you tapped while recording.
 - A brief tap ring flashes on screen when recording (red) and when replaying taps (blue) so you can see the exact spot being tapped.
 - Taps are performed like a real finger touch (including exact long-press durations), which works even on controls that ignore Android's accessibility "click" command, like Google's search bar.
 - Lists that move on their own (when a screen opens, the keyboard appears, or a tap changes the content) are not recorded as scrolls. When a task runs, a scroll only moves the same list it was recorded on. If that list isn't on screen, the step is skipped rather than scrolling something else.
