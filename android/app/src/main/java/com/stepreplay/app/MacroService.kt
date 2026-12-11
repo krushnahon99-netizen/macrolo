@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.Rect
+import android.graphics.Region
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -20,7 +21,9 @@ import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import java.text.DateFormat
@@ -63,6 +66,14 @@ class MacroService : AccessibilityService() {
         private const val JUMP_MOVE_MS = 150L
         private const val ENTER_CHECK_MS = 900L
         private const val MIN_PAUSE_MS = 120L
+        /** How often a found element is re-measured before tapping, until it stops moving (screens slide in). */
+        private const val SETTLE_CHECK_MS = 120L
+        private const val MAX_SETTLE_CHECKS = 12
+        /** How many times an element that vanished while settling is looked up again before tapping anyway. */
+        private const val MAX_REGRABS = 4
+        private const val TAP_MS = 80L
+        /** A tap this soon after a tap on the same thing is a repeat (a double tap, or a tap on a slow screen). */
+        private const val REPEAT_TAP_MS = 1500L
         private val ENTER_KEY_LABELS = setOf("enter", "return", "search", "go", "done", "send", "next", "submit", "↵", "⏎")
         /** Where Chrome and Android WebViews (the Google app's results too) put the address a link points to. */
         private const val TARGET_URL_KEY = "AccessibilityNodeInfo.targetUrl"
@@ -334,13 +345,18 @@ class MacroService : AccessibilityService() {
         addStep(Step(StepType.ENTER, pkg = focused.packageName?.toString().orEmpty()))
         val before = focused.text?.toString()
         val keyboardBefore = keyboardShowing()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (!imeEditorAction() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }
         // Apps that ignore the Enter command get the keyboard's Enter key tapped instead.
         handler.postDelayed({
             if (mode == Mode.RECORDING && keyboardShowing() && !submitted(focused, before, keyboardBefore)) {
-                keyboardEnterPoint()?.let { tap(it.x, it.y, long = false) {} }
+                val popupsBefore = windowIds()
+                keyboardEnterPoint()?.let { p ->
+                    tap(p.x, p.y, long = false) {
+                        handler.postDelayed({ dismissNewPopup(popupsBefore) }, ENTER_CHECK_MS)
+                    }
+                }
             }
         }, ENTER_CHECK_MS)
     }
@@ -379,7 +395,7 @@ class MacroService : AccessibilityService() {
     }
 
     private fun recordTouchAt(x: Float, y: Float, durationMs: Long) {
-        val node = nodeAt(x.toInt(), y.toInt())?.let(::tapTarget)
+        val node = touchedNode(x.toInt(), y.toInt())
         val pkg = node?.packageName?.toString().orEmpty()
         val long = durationMs >= ViewConfiguration.getLongPressTimeout()
         val recordedHold = if (long) durationMs.coerceIn(500L, MAX_HOLD_MS) else 0L
@@ -486,16 +502,219 @@ class MacroService : AccessibilityService() {
     }
 
     private fun nodeAt(x: Int, y: Int): AccessibilityNodeInfo? {
+        val root = topWindowAt(x, y)?.root ?: return null
+        return smallestNodeAt(root, x, y)
+    }
+
+    /** The window a finger at (x, y) lands in: the topmost one there, leaving out Replay's own overlays. */
+    private fun topWindowAt(x: Int, y: Int): AccessibilityWindowInfo? = windows
+        .sortedByDescending { it.layer }
+        .firstOrNull { w ->
+            val rootPkg = w.root?.packageName?.toString()
+            w.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                rootPkg != null && rootPkg != packageName && windowCovers(w, x, y)
+        }
+
+    private fun windowCovers(window: AccessibilityWindowInfo, x: Int, y: Int): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // The area that really takes touches: some keyboards report a window much taller than their keys.
+            val region = Region()
+            window.getRegionInScreen(region)
+            if (!region.isEmpty) return region.contains(x, y)
+        }
+        return Rect().also(window::getBoundsInScreen).contains(x, y)
+    }
+
+    private fun isTouchable(node: AccessibilityNodeInfo) = node.isClickable || node.isLongClickable || node.isEditable
+
+    private fun drawingOrder(node: AccessibilityNodeInfo) =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) node.drawingOrder else 0
+
+    /**
+     * The control a finger at (x, y) would really press, found the way Android hands out touches: the child drawn on
+     * top first, down to the deepest element that reacts to touch. A floating button or a bottom bar drawn over a list
+     * wins over the list item underneath, even though the item is smaller.
+     */
+    private fun touchTargetIn(node: AccessibilityNodeInfo, x: Int, y: Int, depth: Int = 0): AccessibilityNodeInfo? {
+        if (depth > 40) return null
+        val r = Rect()
+        val children = (0 until node.childCount).mapNotNull { i ->
+            val child = node.getChild(i) ?: return@mapNotNull null
+            child.getBoundsInScreen(r)
+            if (child.isVisibleToUser && r.contains(x, y)) IndexedValue(i, child) else null
+        }.sortedWith(
+            compareByDescending<IndexedValue<AccessibilityNodeInfo>> { drawingOrder(it.value) }.thenByDescending { it.index },
+        )
+        for (child in children) touchTargetIn(child.value, x, y, depth + 1)?.let { return it }
+        return node.takeIf(::isTouchable)
+    }
+
+    /** True when [node] is [container] or sits somewhere inside it. */
+    private fun isInside(node: AccessibilityNodeInfo, container: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 40) {
+            if (current == container) return true
+            current = current.parent
+            depth++
+        }
+        return false
+    }
+
+    /** The element itself when it reacts to touch, otherwise the nearest one around it that does. */
+    private fun touchableAround(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 40) {
+            if (isTouchable(current)) return current
+            current = current.parent
+            depth++
+        }
+        return null
+    }
+
+    private fun coversHalfScreen(node: AccessibilityNodeInfo): Boolean {
+        val screen = screenRect()
+        val r = Rect().also(node::getBoundsInScreen)
+        return r.width().toLong() * r.height() >= screen.width().toLong() * screen.height() / 2
+    }
+
+    /** What a recorded touch pressed: the real control under the finger, or the labelled element there. */
+    private fun touchedNode(x: Int, y: Int): AccessibilityNodeInfo? {
+        val root = topWindowAt(x, y)?.root ?: return null
+        touchTargetIn(root, x, y)?.takeIf { !coversHalfScreen(it) }?.let { return it }
+        return smallestNodeAt(root, x, y)?.let(::tapTarget)
+    }
+
+    /**
+     * True when a finger at [point] would press [target] (or something inside it), not a toolbar, bottom bar, floating
+     * button, keyboard or dialog drawn over it.
+     */
+    private fun pointHits(target: AccessibilityNodeInfo, point: PointF): Boolean {
+        val x = point.x.toInt()
+        val y = point.y.toInt()
+        if (!Rect().also(target::getBoundsInScreen).contains(x, y)) return false
+        val window = topWindowAt(x, y) ?: return true
+        if (window.id != target.windowId) return false
+        val root = window.root ?: return true
+        // Nothing there reacts to touch as far as Android can tell (custom drawing): the target handles it itself.
+        val pressed = touchTargetIn(root, x, y) ?: return true
+        return isInside(pressed, target) || pressed == touchableAround(target)
+    }
+
+    /** The preferred spot when a finger there presses [node]; otherwise the closest spot on it that does. */
+    private fun safePoint(node: AccessibilityNodeInfo, preferred: PointF): PointF? {
+        if (pointHits(node, preferred)) return preferred
+        val visible = Rect().also(node::getBoundsInScreen)
+        if (!visible.intersect(screenRect()) || visible.isEmpty) return null
+        val fractions = listOf(0.1f, 0.3f, 0.5f, 0.7f, 0.9f)
+        return fractions
+            .flatMap { fx -> fractions.map { fy -> PointF(visible.left + visible.width() * fx, visible.top + visible.height() * fy) } }
+            .sortedBy { hypot(it.x - preferred.x, it.y - preferred.y) }
+            .firstOrNull { pointHits(node, it) }
+    }
+
+    /**
+     * The element a recorded tap was measured against. Words are often found on the text inside the button that was
+     * pressed, so look up to the control around it whose size matches the recorded one.
+     */
+    private fun anchorFor(node: AccessibilityNodeInfo, step: Step): AccessibilityNodeInfo {
+        val b = step.bounds
+        if (b.width() <= 4 || b.height() <= 4 || isTouchable(node)) return node
+        val r = Rect()
+        val sizeDiff = { n: AccessibilityNodeInfo ->
+            n.getBoundsInScreen(r)
+            abs(r.width() - b.width()) + abs(r.height() - b.height())
+        }
+        var best = node
+        var bestDiff = sizeDiff(node)
+        var current = node.parent
+        var depth = 0
+        while (current != null && depth < 6) {
+            val diff = sizeDiff(current)
+            if (diff < bestDiff) {
+                best = current
+                bestDiff = diff
+            }
+            if (isTouchable(current)) break
+            current = current.parent
+            depth++
+        }
+        return best
+    }
+
+    /** For a tap recorded by position only: whatever is under that exact spot, once the recorded app is showing there. */
+    private fun spotTarget(step: Step, point: PointF): AccessibilityNodeInfo? {
+        val x = point.x.toInt()
+        val y = point.y.toInt()
+        val root = topWindowAt(x, y)?.root ?: return null
+        val pkg = root.packageName?.toString().orEmpty()
+        if (step.pkg.isNotEmpty() && pkg != step.pkg) return null
+        if (step.pkg.isEmpty() && pkg in ignoredPkgs) return null
+        return touchTargetIn(root, x, y) ?: smallestNodeAt(root, x, y)
+    }
+
+    private fun windowIds(): Set<Int> = windows.map { it.id }.toSet()
+
+    /**
+     * Closes a system popup that opened since [before] (like the "Choose input method" picker that the keyboard's
+     * switch button opens), so a wrong guess at a key doesn't block every step after it. Returns true if it did.
+     */
+    private fun dismissNewPopup(before: Set<Int>): Boolean {
+        val popup = windows.firstOrNull { w ->
+            if (w.id in before) return@firstOrNull false
+            val pkg = w.root?.packageName?.toString().orEmpty()
+            w.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
+                w.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY || pkg == "android"
+        } ?: return false
+        if (popup.root?.packageName?.toString() == packageName) return false
+        performGlobalAction(GLOBAL_ACTION_BACK)
+        return true
+    }
+
+    /**
+     * Presses the keyboard's action key (Search, Go, Send, Done or Enter) through the keyboard connection itself, so no
+     * key has to be found and tapped on screen. Needs Android 13 or later.
+     */
+    private fun imeEditorAction(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        val ime = runCatching { inputMethod }.getOrNull() ?: return false
+        val connection = ime.currentInputConnection ?: return false
+        val info = ime.currentInputEditorInfo
+        val options = info?.imeOptions ?: 0
+        val action = options and EditorInfo.IME_MASK_ACTION
+        val plainEnter = info == null || (options and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0 ||
+            action == EditorInfo.IME_ACTION_NONE
+        return runCatching {
+            if (plainEnter) {
+                val t = SystemClock.uptimeMillis()
+                connection.sendKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0))
+                connection.sendKeyEvent(KeyEvent(t, t + 40, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0))
+            } else {
+                connection.performEditorAction(action)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    /** How tall the strip under the keyboard is with gesture navigation (it holds the hide and switch-keyboard buttons). */
+    private fun navigationInset(): Int {
+        val fromWindow = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                getSystemService(WindowManager::class.java)?.currentWindowMetrics?.windowInsets
+                    ?.getInsets(WindowInsets.Type.navigationBars())?.bottom
+            }.getOrNull() ?: 0
+        } else {
+            0
+        }
+        val id = resources.getIdentifier("navigation_bar_frame_height", "dimen", "android").takeIf { it != 0 }
+            ?: resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        val fromResources = if (id != 0) runCatching { resources.getDimensionPixelSize(id) }.getOrDefault(0) else 0
+        return maxOf(fromWindow, fromResources)
+    }
+
+    private fun smallestNodeAt(root: AccessibilityNodeInfo, x: Int, y: Int): AccessibilityNodeInfo? {
         val bounds = Rect()
-        val window = windows
-            .sortedByDescending { it.layer }
-            .firstOrNull { w ->
-                w.getBoundsInScreen(bounds)
-                val rootPkg = w.root?.packageName?.toString()
-                w.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
-                    bounds.contains(x, y) && rootPkg != null && rootPkg != packageName
-            } ?: return null
-        val root = window.root ?: return null
         var best: AccessibilityNodeInfo? = null
         var bestArea = Long.MAX_VALUE
         collect(root) { node ->
@@ -623,13 +842,15 @@ class MacroService : AccessibilityService() {
                 return
             }
             // Anything else started from the home screen (an icon, a folder, the app drawer or its search) depends on
-            // the home layout, so it becomes a direct "open app" step for exactly the app that came up.
+            // the home layout, so it becomes a direct "open app" step for exactly the app that came up. The icon's
+            // name is kept: on phones with cloned apps it tells the original and the clone apart.
+            val iconName = listOfNotNull(lastHomeTap?.text, lastHomeTap?.desc).maxByOrNull { it.length }.orEmpty()
             while (recorded.isNotEmpty() &&
                 (recorded.last().pkg in launcherPkgs || recorded.last().type == StepType.HOME)
             ) {
                 recorded.removeAt(recorded.lastIndex)
             }
-            addStep(Step(StepType.LAUNCH_APP, pkg = pkg, fresh = true))
+            addStep(Step(StepType.LAUNCH_APP, pkg = pkg, fresh = true, desc = iconName.take(200)))
             return
         }
         val causedByAction = lastAction != null &&
@@ -1062,6 +1283,14 @@ class MacroService : AccessibilityService() {
             addStep(Step(StepType.ENTER, pkg = last.pkg))
             return
         }
+        if (value.isEmpty()) {
+            // A box going blank is only a step when the user cleared what they typed. A box that resets itself after a
+            // tap (a dialog's Create button) or reports its empty start would make replay wait for a box that's gone.
+            val typedHere = recorded.any {
+                it.type == StepType.SET_TEXT && it.input.isNotEmpty() && it.pkg == step.pkg && it.viewId == step.viewId
+            }
+            if (!typedHere || SystemClock.uptimeMillis() - lastClickTime < 1500L) return
+        }
         if (last != null && last.type == StepType.SET_TEXT && last.sameTarget(step)) {
             replaceLast(step.copy(delayMs = last.delayMs))
         } else {
@@ -1269,16 +1498,11 @@ class MacroService : AccessibilityService() {
             else -> return null
         }
         val screen = screenRect()
-        val scaledX = if (step.screenW > 0 && step.screenW != screen.width()) {
-            rawX * screen.width() / step.screenW.toFloat()
-        } else {
-            rawX
-        }
-        val scaledY = if (step.screenH > 0 && step.screenH != screen.height()) {
-            rawY * screen.height() / step.screenH.toFloat()
-        } else {
-            rawY
-        }
+        // Only a different screen width means a different resolution. A height that differs on its own comes from how
+        // the navigation bar was counted, and stretching every tap by it would move them all.
+        val rescale = step.screenW > 0 && step.screenW != screen.width()
+        val scaledX = if (rescale) rawX * screen.width() / step.screenW.toFloat() else rawX
+        val scaledY = if (rescale && step.screenH > 0) rawY * screen.height() / step.screenH.toFloat() else rawY
         return PointF(
             scaledX.coerceIn(1f, (screen.width() - 1f).coerceAtLeast(1f)),
             scaledY.coerceIn(1f, (screen.height() - 1f).coerceAtLeast(1f)),
@@ -1291,18 +1515,21 @@ class MacroService : AccessibilityService() {
      * and the same place on it are tapped even if the layout shifted slightly.
      */
     private fun resolveTapPoint(step: Step, node: AccessibilityNodeInfo): PointF? {
-        val nodeRect = Rect().also { node.getBoundsInScreen(it) }
-        if (!nodeRect.intersect(screenRect()) || nodeRect.isEmpty) return null
-        if (step.hasTapPoint && !step.bounds.isEmpty && step.bounds.width() > 0 && step.bounds.height() > 0) {
-            val relX = ((step.tapX - step.bounds.left) / step.bounds.width().toFloat()).coerceIn(0.05f, 0.95f)
-            val relY = ((step.tapY - step.bounds.top) / step.bounds.height().toFloat()).coerceIn(0.05f, 0.95f)
-            val x = (nodeRect.left + nodeRect.width() * relX)
-                .coerceIn(nodeRect.left + 1f, (nodeRect.right - 1f).coerceAtLeast(nodeRect.left + 1f))
-            val y = (nodeRect.top + nodeRect.height() * relY)
-                .coerceIn(nodeRect.top + 1f, (nodeRect.bottom - 1f).coerceAtLeast(nodeRect.top + 1f))
-            return PointF(x, y)
-        }
-        return PointF(nodeRect.exactCenterX(), nodeRect.exactCenterY())
+        val full = Rect().also { node.getBoundsInScreen(it) }
+        val visible = Rect(full)
+        if (!visible.intersect(screenRect()) || visible.isEmpty) return null
+        val inX = { v: Float -> v.coerceIn(visible.left + 2f, (visible.right - 2f).coerceAtLeast(visible.left + 2f)) }
+        val inY = { v: Float -> v.coerceIn(visible.top + 2f, (visible.bottom - 2f).coerceAtLeast(visible.top + 2f)) }
+        val recorded = recordedTapPoint(step)
+        if (!step.hasTapPoint || recorded == null) return PointF(visible.exactCenterX(), visible.exactCenterY())
+        val b = step.bounds
+        val positionOnly = b.width() <= 4 || b.height() <= 4
+        // Recorded by position only, or the same element still in the same place: the exact pixel that was touched.
+        if (positionOnly || full == b) return PointF(inX(recorded.x), inY(recorded.y))
+        // The element moved or changed size: the same relative spot on it.
+        val relX = ((step.tapX - b.left) / b.width().toFloat()).coerceIn(0f, 1f)
+        val relY = ((step.tapY - b.top) / b.height().toFloat()).coerceIn(0f, 1f)
+        return PointF(inX(full.left + full.width() * relX), inY(full.top + full.height() * relY))
     }
 
     private fun distanceToStep(node: AccessibilityNodeInfo, step: Step): Double {
@@ -1338,6 +1565,10 @@ class MacroService : AccessibilityService() {
     private fun findTarget(step: Step, strict: Boolean = true): AccessibilityNodeInfo? {
         val roots = rootsFor(step.pkg)
         if (roots.isEmpty()) return null
+        if (!step.hasIdentity && (step.bounds.width() <= 4 || step.bounds.height() <= 4)) {
+            // Recorded by position only: the exact spot is what matters, never the nearest button's center.
+            return recordedTapPoint(step)?.let { spotTarget(step, it) }
+        }
         val candidates = mutableListOf<AccessibilityNodeInfo>()
         if (step.viewId.isNotEmpty()) {
             roots.forEach { candidates += it.findAccessibilityNodeInfosByViewId(step.viewId) }
@@ -1374,10 +1605,8 @@ class MacroService : AccessibilityService() {
                     candidates += collect(root, limit = 1500) { node ->
                         if (!node.isVisibleToUser || !node.isClickable) return@collect false
                         node.getBoundsInScreen(r)
-                        if (r.isEmpty) return@collect false
-                        val contains = r.contains(point.x.toInt(), point.y.toInt())
-                        val near = hypot((r.exactCenterX() - point.x).toDouble(), (r.exactCenterY() - point.y).toDouble()) <= 90.0
-                        contains || near
+                        // Only what lies under the spot: a small button merely nearby is a different control.
+                        !r.isEmpty && r.contains(point.x.toInt(), point.y.toInt())
                     }
                 }
             }
@@ -1398,11 +1627,11 @@ class MacroService : AccessibilityService() {
         if (step.created.isNotEmpty() && step.edge.isNotEmpty()) {
             // Older items can share the new one's name; the new one is the one closest to where new items appear.
             val r = Rect()
-            return if (step.edge == "end") matching.maxByOrNull { it.getBoundsInScreen(r); r.bottom }
-            else matching.minByOrNull { it.getBoundsInScreen(r); r.top }
+            return (if (step.edge == "end") matching.maxByOrNull { it.getBoundsInScreen(r); r.bottom }
+            else matching.minByOrNull { it.getBoundsInScreen(r); r.top })?.let { anchorFor(it, step) }
         }
         val best = matching.minByOrNull { node ->
-            var score = distanceToStep(node, step)
+            var score = distanceToStep(anchorFor(node, step), step)
             if (step.viewId.isNotEmpty() && node.viewIdResourceName != step.viewId) score += 1500.0
             if (step.text.isNotEmpty() && !textMatches(node, step.text)) score += 6000.0
             if (step.desc.isNotEmpty() && !nodeMatchesLabel(node, step.desc)) score += 3000.0
@@ -1415,10 +1644,11 @@ class MacroService : AccessibilityService() {
         val hasRecordedLabel = step.text.isNotEmpty() || step.desc.isNotEmpty()
         val labelMatched = (step.text.isNotEmpty() && textMatches(best, step.text)) ||
             (step.desc.isNotEmpty() && nodeMatchesLabel(best, step.desc))
-        if (hasRecordedLabel && !labelMatched && distanceToStep(best, step) > 120.0) {
+        val anchor = anchorFor(best, step)
+        if (hasRecordedLabel && !labelMatched && distanceToStep(anchor, step) > 120.0) {
             return null
         }
-        return best
+        return anchor
     }
 
     private fun mentionsSearch(value: String?) = value?.contains("search", ignoreCase = true) == true
@@ -1482,8 +1712,14 @@ class MacroService : AccessibilityService() {
             w.getBoundsInScreen(r)
             if (r.top > area.centerY() && r.top < bottom && r.width() > area.width() / 2) bottom = r.top
         }
+        // With gesture navigation the keyboard's own window also holds the strip under the keys, with the hide and
+        // switch-keyboard buttons. Guessing into that strip opens the "Choose input method" picker instead of Enter.
+        if (bottom >= screenRect().bottom - 2) {
+            val strip = navigationInset()
+            if (bottom - strip > area.top + area.height() / 2) bottom -= strip
+        }
         val height = bottom - area.top
-        return PointF(area.right - area.width() * 0.075f, bottom - height * 0.1f)
+        return PointF(area.right - area.width() * 0.075f, bottom - height * 0.12f)
     }
 
     /** How much a node and a screen area overlap: 1 for the same spot, 0 for no overlap. */
@@ -1636,7 +1872,11 @@ class MacroService : AccessibilityService() {
     private fun screenRect(): Rect {
         val wm = getSystemService(WindowManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) return Rect(wm.currentWindowMetrics.bounds)
-        val metrics = resources.displayMetrics
+        // The whole display, navigation bar included, so taps near the bottom aren't pulled up.
+        val metrics = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        val display = wm?.defaultDisplay
+        if (display != null) display.getRealMetrics(metrics) else metrics.setTo(resources.displayMetrics)
         return Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
     }
 
@@ -1660,7 +1900,7 @@ class MacroService : AccessibilityService() {
         val duration = when {
             holdMs > 0L -> holdMs.coerceIn(50L, MAX_HOLD_MS)
             long -> 900L
-            else -> 60L
+            else -> TAP_MS
         }
         gesture(GestureDescription.StrokeDescription(path, 0, duration), done)
     }
@@ -1787,6 +2027,8 @@ class MacroService : AccessibilityService() {
             seeks = 0
             seekDone = false
             jumped = false
+            regrabs = 0
+            pickedCopy = false
             if (step.type != StepType.WAIT) {
                 seekForward = skippedForward ?: true
                 seekSoon = skippedForward != null || step.created.isNotEmpty()
@@ -1891,18 +2133,49 @@ class MacroService : AccessibilityService() {
                 advance(false)
                 return
             }
-            waitForApp(step.pkg, deadline)
+            waitForApp(step.pkg, deadline, launched = step)
         }
 
-        private fun waitForApp(pkg: String, deadline: Long, enteredAt: Long = 0L) {
+        private fun waitForApp(pkg: String, deadline: Long, enteredAt: Long = 0L, launched: Step? = null) {
             val inApp = rootInActiveWindow?.packageName?.toString() == pkg || rootsFor(pkg).isNotEmpty()
+            if (!inApp && launched != null && !pickedCopy && pickAppCopy(launched)) pickedCopy = true
             val firstSeen = if (inApp && enteredAt == 0L) now() else enteredAt
             val uiReady = inApp && (isAppUiReady(pkg) || now() - firstSeen >= 3500L)
             when {
                 uiReady -> later(paced(400, 200)) { advance(true) }
-                now() < deadline -> later(pollMs()) { waitForApp(pkg, deadline, firstSeen) }
+                now() < deadline -> later(pollMs()) { waitForApp(pkg, deadline, firstSeen, launched) }
                 else -> advance(inApp)
             }
+        }
+
+        private var pickedCopy = false
+
+        /**
+         * Phones that run two copies of an app (App Cloner, Dual Apps, Parallel Apps) ask which one to open. Picks the
+         * copy whose name matches the home screen icon tapped while recording, otherwise the original.
+         */
+        private fun pickAppCopy(step: Step): Boolean {
+            val label = appLabel(this@MacroService, step.pkg).trim()
+            if (label.isEmpty() || label == step.pkg) return false
+            val options = windows.mapNotNull { it.root }
+                .filter { root ->
+                    val p = root.packageName?.toString().orEmpty()
+                    p != step.pkg && p != packageName && p !in launcherPkgs
+                }
+                .flatMap { root ->
+                    collect(root, limit = 800) { n -> n.isVisibleToUser && labels(n).any { it.contains(label, ignoreCase = true) } }
+                }
+                .map { n -> n to labels(n).first { it.contains(label, ignoreCase = true) } }
+                .distinctBy { it.second.lowercase() }
+            if (options.size < 2) return false
+            val icon = step.desc.trim()
+            val extra = icon.replace(label, "", ignoreCase = true).trim(' ', '(', ')', '-', ':', ',')
+            val pick = options.firstOrNull { it.second.equals(icon, ignoreCase = true) }
+                ?: options.firstOrNull { extra.isNotEmpty() && it.second.contains(extra, ignoreCase = true) }
+                ?: options.minByOrNull { it.second.length }
+                ?: return false
+            clickNode(touchableAround(pick.first) ?: pick.first, long = false) {}
+            return true
         }
 
         private fun click(
@@ -1961,7 +2234,21 @@ class MacroService : AccessibilityService() {
             when {
                 node != null && step.link.isNotEmpty() -> openResult(step, node, long)
                 node != null && search -> openSearch(step, node)
-                node != null -> clickNode(node, long, step) { advance(true) }
+                node != null -> {
+                    // The element left while waiting for it to stop moving: the screen changed, so look again.
+                    val lookAgain = if (regrabs < MAX_REGRABS) {
+                        {
+                            regrabs++
+                            click(step, deadline, wentHome = true, triedAutoEnter = triedAutoEnter, autoScrolls = autoScrolls)
+                        }
+                    } else {
+                        null
+                    }
+                    clickNode(node, long, step, onGone = lookAgain) { advance(true) }
+                }
+                // A repeat of the tap just made (a double tap, or a tap while the screen was slow): its target has
+                // usually moved on with the first tap, so don't spend the whole timeout searching for it.
+                isRepeatTap(step, prevStep) && now() - stepStartedAt > REPEAT_TAP_MS -> advance(true)
                 appExpected && !isAppUiReady(step.pkg) && now() < deadline ->
                     later(pollMs()) { click(step, deadline, wentHome = true, triedAutoEnter = triedAutoEnter, autoScrolls = autoScrolls) }
                 // If the previous step typed text and the box is still focused, submit it via keyboard Enter.
@@ -2141,7 +2428,7 @@ class MacroService : AccessibilityService() {
          */
         private fun openSearch(step: Step, node: AccessibilityNodeInfo?) {
             val area = node?.let { n -> Rect().also { n.getBoundsInScreen(it) } } ?: Rect(step.bounds)
-            val point = node?.let { resolveTapPoint(step, it) } ?: recordedTapPoint(step)
+            val point = node?.let { n -> resolveTapPoint(step, n)?.let { safePoint(n, it) ?: it } } ?: recordedTapPoint(step)
             val attempts = mutableListOf<(() -> Unit) -> Unit>()
             if (point != null) {
                 attempts += { done ->
@@ -2219,20 +2506,62 @@ class MacroService : AccessibilityService() {
             node: AccessibilityNodeInfo,
             long: Boolean,
             step: Step? = null,
+            onGone: (() -> Unit)? = null,
+            revealed: Boolean = false,
             done: () -> Unit,
         ) {
-            val point = if (step != null) resolveTapPoint(step, node) else tapPoint(node)
-            if (point == null) {
-                performClickAction(node, long)
-                done()
-                return
-            }
-            bar.showTapIndicator(point.x, point.y, R.color.primary)
-            tap(point.x, point.y, long, step?.holdMs ?: 0L) { ok ->
-                if (!ok) performClickAction(node, long)
-                done()
+            whenSettled(node, Rect().also(node::getBoundsInScreen), 0) { present ->
+                if (!present && onGone != null) {
+                    onGone()
+                    return@whenSettled
+                }
+                val preferred = if (step != null) resolveTapPoint(step, node) else tapPoint(node)
+                val point = preferred?.let { safePoint(node, it) }
+                val holdMs = step?.holdMs ?: 0L
+                when {
+                    point != null -> {
+                        bar.showTapIndicator(point.x, point.y, R.color.primary)
+                        tap(point.x, point.y, long, holdMs) { ok ->
+                            if (!ok) performClickAction(node, long)
+                            done()
+                        }
+                    }
+                    // Covered by a bar, the keyboard or a dialog: bring it into the open, then measure again.
+                    !revealed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                        node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id) ->
+                        later(400) { clickNode(node, long, step, onGone, revealed = true, done = done) }
+                    // Still covered: the accessibility click reaches exactly this element without touching what's on top.
+                    performClickAction(node, long) -> done()
+                    preferred != null -> {
+                        bar.showTapIndicator(preferred.x, preferred.y, R.color.primary)
+                        tap(preferred.x, preferred.y, long, holdMs) { done() }
+                    }
+                    else -> done()
+                }
             }
         }
+
+        /**
+         * Waits until [node] stops moving (a screen sliding in, a list still loading) so the tap lands where the element
+         * really is, not where it was a moment ago. Reports false if it disappeared meanwhile.
+         */
+        private fun whenSettled(node: AccessibilityNodeInfo, last: Rect, checks: Int, done: (Boolean) -> Unit) {
+            later(SETTLE_CHECK_MS) {
+                if (!node.refresh() || !node.isVisibleToUser) {
+                    done(false)
+                    return@later
+                }
+                val current = Rect().also(node::getBoundsInScreen)
+                if (current == last || checks >= MAX_SETTLE_CHECKS) done(true) else whenSettled(node, current, checks + 1, done)
+            }
+        }
+
+        private var regrabs = 0
+
+        private fun isRepeatTap(step: Step, prev: Step?): Boolean =
+            prev != null && step.hasIdentity && step.delayMs < REPEAT_TAP_MS &&
+                (prev.type == StepType.CLICK || prev.type == StepType.LONG_CLICK) &&
+                prev.pkg == step.pkg && prev.viewId == step.viewId && prev.text == step.text && prev.desc == step.desc
 
         private fun type(step: Step, deadline: Long, triedOpening: Boolean = false) {
             val node = findEditable(step)
@@ -2246,6 +2575,8 @@ class MacroService : AccessibilityService() {
                     val accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
                     later(300) { confirmTyped(node, step.input, accepted) }
                 }
+                // Clearing a box that isn't on screen any more: there is nothing left to clear.
+                step.input.isEmpty() && now() > deadline - FIND_TIMEOUT_MS + 1500 -> advance(true)
                 // No text box yet, usually because the tap on a search bar was never recorded. Open it ourselves.
                 !triedOpening && (step.desc.isEmpty() || mentionsSearch(step.desc)) &&
                     now() > deadline - FIND_TIMEOUT_MS + 2500 -> {
@@ -2312,27 +2643,42 @@ class MacroService : AccessibilityService() {
                 ?: prevTyped?.let(::findEditable)?.also { it.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
             if (node == null) {
                 when {
-                    keyboardShowing() && now() > deadline - FIND_TIMEOUT_MS + 1500 -> tapEnterKey()
+                    keyboardShowing() && now() > deadline - FIND_TIMEOUT_MS + 1500 ->
+                        if (imeEditorAction()) later(ENTER_CHECK_MS) { advance(true) } else tapEnterKey()
                     now() < deadline -> later(pollMs()) { enter(step, deadline, raisedKeyboard) }
                     else -> advance(false)
                 }
                 return
             }
-            // The key can only be tapped with the keyboard up; tapping the box brings it back.
+            // The keyboard needs to be up to take the key; tapping the box brings it back.
             if (!keyboardShowing() && !raisedKeyboard) {
                 clickNode(node, long = false) { later(700) { enter(step, deadline, raisedKeyboard = true) } }
                 return
             }
-            val before = node.text?.toString()
-            val keyboardBefore = keyboardShowing()
-            val sent = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-            later(ENTER_CHECK_MS) {
-                when {
-                    submitted(node, before, keyboardBefore) -> advance(true)
-                    keyboardShowing() -> tapEnterKey()
-                    else -> advance(sent)
+            pressEnter(node, node.text?.toString(), keyboardShowing(), attempt = 0)
+        }
+
+        /**
+         * Tries each way of pressing Enter in turn, stopping as soon as one works: the keyboard's own action key through
+         * its connection (exact, Android 13+), then Android's Enter command, and only then a tap on the key's position.
+         */
+        private fun pressEnter(box: AccessibilityNodeInfo, before: String?, keyboardBefore: Boolean, attempt: Int) {
+            val sent = when (attempt) {
+                0 -> imeEditorAction()
+                1 -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    box.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                else -> {
+                    if (keyboardShowing()) tapEnterKey() else advance(false)
+                    return
                 }
+            }
+            if (!sent) {
+                pressEnter(box, before, keyboardBefore, attempt + 1)
+                return
+            }
+            later(ENTER_CHECK_MS) {
+                if (submitted(box, before, keyboardBefore)) advance(true)
+                else pressEnter(box, before, keyboardBefore, attempt + 1)
             }
         }
 
@@ -2342,7 +2688,14 @@ class MacroService : AccessibilityService() {
                 advance(false)
                 return
             }
-            tap(point.x, point.y, long = false) { ok -> later(ENTER_CHECK_MS) { advance(ok) } }
+            val popupsBefore = windowIds()
+            bar.showTapIndicator(point.x, point.y, R.color.primary)
+            tap(point.x, point.y, long = false) { ok ->
+                later(ENTER_CHECK_MS) {
+                    // A wrong guess can open a system menu (the keyboard picker); close it so later steps still run.
+                    advance(ok && !dismissNewPopup(popupsBefore))
+                }
+            }
         }
 
         private fun scroll(step: Step, deadline: Long) {

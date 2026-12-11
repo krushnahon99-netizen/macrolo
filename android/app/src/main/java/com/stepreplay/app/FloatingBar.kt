@@ -7,6 +7,7 @@ import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -36,6 +37,18 @@ class FloatingBar(private val context: Context) {
     private var captureParams: WindowManager.LayoutParams? = null
 
     private fun px(dp: Int) = (dp * density).toInt()
+
+    /**
+     * Lets a full-screen layer reach into the camera cutout area, so its (0, 0) is the screen's top-left corner. Without
+     * it the touch layer misses touches near the cutout and the tap ring is drawn shifted from the real tap.
+     */
+    private fun WindowManager.LayoutParams.fillCutout() = apply {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
     private fun color(id: Int) = ContextCompat.getColor(context, id)
 
     fun show(
@@ -205,7 +218,7 @@ class FloatingBar(private val context: Context) {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
-        ).apply { gravity = Gravity.TOP or Gravity.START }
+        ).apply { gravity = Gravity.TOP or Gravity.START }.fillCutout()
         windowManager.addView(layer, params)
         capture = layer
         captureParams = params
@@ -277,7 +290,7 @@ class FloatingBar(private val context: Context) {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
-        )
+        ).fillCutout()
         windowManager.addView(layer, params)
         catcher = layer
     }
@@ -306,7 +319,7 @@ class FloatingBar(private val context: Context) {
             gravity = Gravity.TOP or Gravity.START
             this.x = (x - size / 2f).toInt()
             this.y = (y - size / 2f).toInt()
-        }
+        }.fillCutout()
         runCatching { windowManager.addView(ring, params) }.onSuccess {
             tapIndicator = ring
             mainHandler.postDelayed({
