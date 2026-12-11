@@ -385,6 +385,51 @@ class FloatingBar(private val context: Context) {
         catcher = null
     }
 
+    private var focusProbe: View? = null
+
+    /**
+     * Android lets only the app in front read the clipboard, and Replay's windows never take focus. To learn what an app
+     * just copied, a one-pixel see-through window takes focus for a moment, reads the clipboard and goes away again.
+     * Reports null when that wasn't possible.
+     */
+    fun readClipboardWithFocus(onResult: (String?) -> Unit) {
+        if (focusProbe != null) {
+            onResult(null)
+            return
+        }
+        var done = false
+        lateinit var probe: View
+        val finish = { text: String? ->
+            if (!done) {
+                done = true
+                runCatching { windowManager.removeView(probe) }
+                if (focusProbe === probe) focusProbe = null
+                onResult(text)
+            }
+        }
+        probe = object : View(context) {
+            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                super.onWindowFocusChanged(hasWindowFocus)
+                if (hasWindowFocus) finish(readClipboard(context))
+            }
+        }
+        val params = WindowManager.LayoutParams(
+            1,
+            1,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSPARENT,
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+        if (runCatching { windowManager.addView(probe, params) }.isFailure) {
+            onResult(null)
+            return
+        }
+        focusProbe = probe
+        mainHandler.postDelayed({ finish(null) }, 600)
+    }
+
     fun hide() {
         hideTapCatcher()
         hideTapIndicator()

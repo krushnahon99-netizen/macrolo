@@ -1,10 +1,23 @@
 package com.stepreplay.app
 
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Rect
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+
+/**
+ * Stands in a typed step's text for a part that was pasted from the clipboard while recording. When the task runs,
+ * the clipboard is pasted there, so the box gets what the task copied this time, not what was pasted back then.
+ */
+const val CLIP_MARK = "\u0000clipboard\u0000"
+
+/** The text on the clipboard, or null when it is empty or Android doesn't let Replay see it right now. */
+fun readClipboard(context: Context): String? = runCatching {
+    val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
+    if (clip == null || clip.itemCount == 0) null else clip.getItemAt(0).coerceToText(context)?.toString()
+}.getOrNull()?.takeIf { it.isNotBlank() }
 
 enum class StepType { LAUNCH_APP, CLICK, LONG_CLICK, SET_TEXT, ENTER, SCROLL, BACK, HOME, RECENTS, WAIT, COPY, PASTE, OPEN_URL }
 
@@ -97,7 +110,9 @@ data class Step(
             StepType.LAUNCH_APP -> "Open ${appCopy.ifEmpty { appLabel(context, pkg) }}"
             StepType.CLICK -> "Tap $target"
             StepType.LONG_CLICK -> "Long-press $target"
-            StepType.SET_TEXT -> "Type \"${input.take(40)}\""
+            StepType.SET_TEXT ->
+                if (input == CLIP_MARK) "Paste clipboard" + if (desc.isNotEmpty()) " into \"${desc.take(30)}\"" else ""
+                else "Type \"${input.replace(CLIP_MARK, "[clipboard]").take(40)}\""
             StepType.ENTER -> "Press keyboard Enter"
             StepType.SCROLL -> "Scroll ${if (forward) "forward" else "back"}" + if (count > 1) " x$count" else ""
             StepType.BACK -> "Press Back"
@@ -192,7 +207,7 @@ data class Macro(
 
     companion object {
         /** Goes up when the recorder changes what it saves. Tasks saved before it was tracked count as 1. */
-        const val RECORDER_VERSION = 2
+        const val RECORDER_VERSION = 3
         /** The first recorder (Replay 1.13) that never saved copies of the taps it passed on to the app. */
         const val ECHO_FREE_RECORDER = 2
 
