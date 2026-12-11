@@ -47,6 +47,8 @@ class MacroService : AccessibilityService() {
         private fun notifyListeners() = listeners.forEach { it() }
 
         private const val FIND_TIMEOUT_MS = 8000L
+        /** How long a run waits for the person to pick which copy of a cloned app the task uses. */
+        private const val COPY_CHOICE_MS = 60_000L
         private const val POLL_MS = 300L
         private const val SCROLL_BURST_MS = 700L
         private const val SCROLL_STEP_INTERVAL_MS = 750L
@@ -113,6 +115,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private var lastLayoutChangeAt = 0L
     private var lastActionAt = 0L
     private var warnedPassword = false
+    private var warnedUnlocatable = false
     private var ignoreClicksUntil = 0L
     private var ignoreTextUntil = 0L
     private var ignoreScrollUntil = 0L
@@ -167,6 +170,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         currentPkg = ""
         keyboardTop = null
         warnedPassword = false
+        warnedUnlocatable = false
+        // Every recording starts catching taps where the finger lands. Left off from an earlier recording, Replay only
+        // gets what apps choose to report: home screen icon taps go missing, and some apps report a tap without saying
+        // what was pressed, which leaves nothing to replay.
+        captureTouches = true
         lastClickTime = 0L
         lastBackTime = 0L
         lastScrollEventTime = 0L
@@ -184,7 +192,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             getColor(R.color.record), recordingStatus(), alignEnd = false,
             actions = recordActions(), active = activeChips(),
         )
-        if (captureTouches) startTouchCapture()
+        startTouchCapture()
         notifyListeners()
     }
 
@@ -372,6 +380,26 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         toast(
             if (captureTouches) "Every tap is recorded where you touch"
             else "Tap capture is off. Some taps, like Google search results, may not be recorded.",
+        )
+    }
+
+    /**
+     * Adds a tap the app reported by itself (tap capture is off). Some apps, cloned apps among them, report a tap
+     * without saying what was pressed or where, so replay would have nothing to find. The step is still kept, so the
+     * gap shows in the step list, and tap capture comes back on so the taps after it are recorded where they land.
+     */
+    private fun addReportedClick(step: Step) {
+        addStep(step)
+        if (step.canBeLocated || warnedUnlocatable) return
+        warnedUnlocatable = true
+        if (!captureTouches) {
+            captureTouches = true
+            startTouchCapture()
+            bar.setActions(recordActions(), activeChips())
+        }
+        toast(
+            "Replay could not see what you just tapped in ${appLabel(this, step.pkg)}, so Tap is back on. " +
+                "Go back and do that tap again, or record the task again.",
         )
     }
 
@@ -759,11 +787,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> if (pkg !in ignoredPkgs) {
                 lastClickTime = SystemClock.uptimeMillis()
-                addStep(describe(StepType.CLICK, pkg, event))
+                addReportedClick(describe(StepType.CLICK, pkg, event))
             }
             AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> if (pkg !in ignoredPkgs) {
                 lastClickTime = SystemClock.uptimeMillis()
-                addStep(describe(StepType.LONG_CLICK, pkg, event))
+                addReportedClick(describe(StepType.LONG_CLICK, pkg, event))
             }
             AccessibilityEvent.TYPE_VIEW_SELECTED -> if (pkg !in ignoredPkgs) {
                 recordSelectionTap(pkg, event)
@@ -2065,6 +2093,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
         private fun advance(ok: Boolean) {
             if (cancelled) return
+            if (askingCopy) {
+                askingCopy = false
+                bar.hideTapCatcher()
+            }
             if (!ok) missed++
             index++
             next()
@@ -2198,8 +2230,9 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             var until = deadline
             if (!inApp && launched != null && !pickedCopy && pickAppCopy(launched)) {
                 pickedCopy = true
-                // Choosing the copy (and maybe going back to the home screen for its icon) takes a few seconds.
-                until = deadline + 5000
+                // Choosing the copy (and maybe going back to the home screen for its icon) takes a few seconds; asking
+                // the person which copy to use takes as long as they need.
+                until = deadline + if (askingCopy) COPY_CHOICE_MS else 5000
             }
             val firstSeen = if (inApp && enteredAt == 0L) now() else enteredAt
             val uiReady = inApp && (isAppUiReady(pkg) || now() - firstSeen >= 3500L)
@@ -2212,18 +2245,12 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
         private var pickedCopy = false
         private var triedHomeIcon = false
+        private var askingCopy = false
+        private var warnedUnrecorded = false
 
-        /**
-         * Phones that run two copies of an app (App Cloner, Dual Apps, Parallel Apps) ask which one to open. The
-         * recorded home screen icon decides. When its name marks it as the copy (or names it some other way), the
-         * matching choice is tapped. Many launchers show the clone under the plain app name, so a plain name says
-         * nothing: then the same icon is tapped on the home screen again, which opens exactly the copy that was
-         * recorded.
-         */
-        private fun pickAppCopy(step: Step): Boolean {
-            val label = appLabel(this@MacroService, step.pkg).trim()
-            if (label.isEmpty() || label == step.pkg) return false
-            val options = windows.mapNotNull { it.root }
+        /** The choices in Android's "which copy" question for [label], each with the name it shows there. */
+        private fun copyOptions(step: Step, label: String): List<Pair<AccessibilityNodeInfo, String>> =
+            windows.mapNotNull { it.root }
                 .filter { root ->
                     val p = root.packageName?.toString().orEmpty()
                     p != step.pkg && p != packageName && p !in launcherPkgs
@@ -2233,7 +2260,24 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 }
                 .map { n -> n to labels(n).first { it.contains(label, ignoreCase = true) } }
                 .distinctBy { it.second.lowercase() }
+
+        /**
+         * Phones that run two copies of an app (App Cloner, Dual Apps, Parallel Apps) ask which one to open. A copy
+         * picked on an earlier run is tapped again. Otherwise the recorded home screen icon decides: when its name
+         * marks it as the copy (or names it some other way), the matching choice is tapped. Many launchers show the
+         * clone under the plain app name, so a plain name says nothing: then the same icon is tapped on the home screen
+         * again, which opens exactly the copy that was recorded. With no icon recorded at all, the person is asked once.
+         */
+        private fun pickAppCopy(step: Step): Boolean {
+            val label = appLabel(this@MacroService, step.pkg).trim()
+            if (label.isEmpty() || label == step.pkg) return false
+            val options = copyOptions(step, label)
             if (options.size < 2) return false
+            val saved = step.appCopy.trim()
+            options.firstOrNull { saved.isNotEmpty() && it.second.equals(saved, ignoreCase = true) }?.let { pick ->
+                clickNode(touchableAround(pick.first) ?: pick.first, long = false) {}
+                return true
+            }
             val icon = step.desc.trim()
             val extra = icon.replace(label, "", ignoreCase = true).trim(' ', '(', ')', '-', ':', ',')
             val markedCopy = { name: String -> isCopyName(name.replace(label, " ", ignoreCase = true)) }
@@ -2252,11 +2296,63 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 openFromHomeIcon(step)
                 return true
             }
+            // Nothing recorded says which copy: picking one would be a guess (often the wrong one), so ask.
+            if (icon.isEmpty()) {
+                askForCopy(step, label)
+                return true
+            }
             val pick = options.firstOrNull { it.second.equals(icon, ignoreCase = true) }
                 ?: options.minByOrNull { it.second.length }
                 ?: return false
             clickNode(touchableAround(pick.first) ?: pick.first, long = false) {}
             return true
+        }
+
+        /** Covers the screen until the person taps the copy of the app this task should open. */
+        private fun askForCopy(step: Step, label: String) {
+            askingCopy = true
+            bar.showTapCatcher("Tap the $label this task uses. Replay will remember it.") { x, y ->
+                onCopyTapped(step, label, x, y)
+            }
+        }
+
+        private fun onCopyTapped(step: Step, label: String, x: Float, y: Float) {
+            if (cancelled || !askingCopy) return
+            val r = Rect()
+            val chosen = copyOptions(step, label).firstOrNull { (node, _) ->
+                (touchableAround(node) ?: node).getBoundsInScreen(r)
+                r.contains(x.toInt(), y.toInt())
+            }
+            if (chosen == null) {
+                // Not one of the copies (a checkbox like "Always", or a tap beside the question): pass it on, then ask
+                // again while the question is still showing.
+                tap(x, y, long = false) {
+                    later(500) {
+                        if (askingCopy && copyOptions(step, label).size >= 2) askForCopy(step, label)
+                    }
+                }
+                return
+            }
+            askingCopy = false
+            rememberCopy(step, chosen.second)
+            clickNode(touchableAround(chosen.first) ?: chosen.first, long = false) {}
+        }
+
+        /** Saves the picked copy on every "open" step of that app that didn't record one, in this run and the task. */
+        private fun rememberCopy(step: Step, name: String) {
+            val undecided = { s: Step ->
+                s.type == StepType.LAUNCH_APP && s.pkg == step.pkg && s.desc.isBlank() && s.appCopy.isEmpty()
+            }
+            val fill = { steps: MutableList<Step> ->
+                for (i in steps.indices) if (undecided(steps[i])) steps[i] = steps[i].copy(appCopy = name)
+            }
+            fill(macro.steps)
+            MacroStore.get(this@MacroService, macro.id)?.let { stored ->
+                fill(stored.steps)
+                MacroStore.upsert(this@MacroService, stored)
+            }
+            notifyListeners()
+            toast("Saved: this task opens $name")
         }
 
         /**
@@ -2301,6 +2397,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
 
         private fun isCopyName(name: String): Boolean = COPY_NAME.containsMatchIn(name)
+
+        /** Said once per run: a tap saved with nothing to find it by can only be fixed by recording it again. */
+        private fun warnUnrecorded() {
+            if (warnedUnrecorded) return
+            warnedUnrecorded = true
+            toast("Step ${index + 1} was skipped: Replay never recorded where that tap was. Record this task again with Tap on (blue).")
+        }
 
         private fun click(
             step: Step,
@@ -2412,7 +2515,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 // Tapping the same-looking button on another card would open the wrong thing.
                 step.context.isNotEmpty() -> advance(false)
                 search -> openSearch(step, null)
-                fallbackPoint == null -> advance(false)
+                fallbackPoint == null -> {
+                    if (!step.canBeLocated) warnUnrecorded()
+                    advance(false)
+                }
                 // The labelled element never showed up and its old spot now holds something else (another list item,
                 // another button): tapping there would open the wrong thing, so the step is skipped instead.
                 spotHoldsSomethingElse(step, fallbackPoint) -> advance(false)
@@ -2684,10 +2790,14 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
          * leaves the screen exactly as it was. When that happens and what the next step needs still isn't there, the
          * element is pressed once more the other way: the accessibility click after a finger tap, or a finger tap
          * after the accessibility click.
+         *
+         * A changed screen proves a finger tap worked. After only the accessibility click it may just be a list still
+         * loading (apps often ignore that click), so then what the next step needs has to show up as well.
          */
         private fun confirmTap(step: Step, node: AccessibilityNodeInfo, long: Boolean, until: Long, retried: Boolean) {
             if (cancelled) return
-            if (long || screenSignature(step.pkg) != tapSignature || !nextStepMissing()) {
+            val changed = screenSignature(step.pkg) != tapSignature
+            if (long || !nextStepMissing() || (changed && (lastTapGesture || retried))) {
                 advance(true)
                 return
             }
@@ -2702,6 +2812,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             val point = tapPoint(node)?.let { safePoint(node, it) }
             val viaAction = lastTapGesture && performClickAction(node, long = false)
             if (!viaAction && point != null) {
+                lastTapGesture = true
                 bar.showTapIndicator(point.x, point.y, R.color.primary)
                 tap(point.x, point.y, long = false) { }
             } else if (!viaAction) {

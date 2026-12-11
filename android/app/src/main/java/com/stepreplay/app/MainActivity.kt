@@ -55,6 +55,8 @@ class MainActivity : AppCompatActivity() {
         recordButton = findViewById(R.id.recordButton)
         tips = findViewById(R.id.tips)
         emptyText = findViewById(R.id.emptyText)
+        val versionName = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
+        findViewById<TextView>(R.id.version).text = getString(R.string.version_label, versionName ?: "?")
 
         adapter = MacroAdapter(onRun = ::run, onMore = ::showMenu)
         findViewById<RecyclerView>(R.id.list).apply {
