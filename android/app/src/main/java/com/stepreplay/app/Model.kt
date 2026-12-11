@@ -35,9 +35,14 @@ data class Step(
     val edge: String = "",
     /** The web address a tapped link leads to (a Google search result, for example), or "" for anything else. */
     val link: String = "",
+    /** For opening a cloned app: the copy picked in Android's "which app" question, by the name shown there. */
+    val appCopy: String = "",
 ) {
     val hasIdentity: Boolean get() = viewId.isNotEmpty() || text.isNotEmpty() || desc.isNotEmpty() || link.isNotEmpty()
     val hasTapPoint: Boolean get() = tapX >= 0f && tapY >= 0f
+
+    /** False for a tap saved with nothing to find it by: no label, no place in the screen's layout, no position. */
+    val canBeLocated: Boolean get() = hasIdentity || hasTapPoint || !bounds.isEmpty || nodePath.isNotEmpty()
 
     /** The site a link leads to, without "www.", like "example.vercel.app". */
     val linkHost: String get() = linkHostOf(link)
@@ -68,12 +73,14 @@ data class Step(
         .put("created", created)
         .put("edge", edge)
         .put("link", link)
+        .put("appCopy", appCopy)
 
     fun label(context: Context): String {
         val pointLabel = when {
             hasTapPoint -> "screen point (${tapX.toInt()}, ${tapY.toInt()})"
             !bounds.isEmpty -> "screen point (${bounds.centerX()}, ${bounds.centerY()})"
-            else -> "screen point"
+            canBeLocated -> "screen point"
+            else -> "(spot not recorded, record again)"
         }
         val target = when {
             text.isNotEmpty() -> "\"${text.take(40)}\""
@@ -87,7 +94,7 @@ data class Step(
             else -> ""
         } + if (linkHost.isNotEmpty()) " (link to $linkHost)" else ""
         return when (type) {
-            StepType.LAUNCH_APP -> "Open ${appLabel(context, pkg)}"
+            StepType.LAUNCH_APP -> "Open ${appCopy.ifEmpty { appLabel(context, pkg) }}"
             StepType.CLICK -> "Tap $target"
             StepType.LONG_CLICK -> "Long-press $target"
             StepType.SET_TEXT -> "Type \"${input.take(40)}\""
@@ -129,6 +136,7 @@ data class Step(
             created = o.optString("created"),
             edge = o.optString("edge"),
             link = o.optString("link"),
+            appCopy = o.optString("appCopy"),
         )
     }
 }
