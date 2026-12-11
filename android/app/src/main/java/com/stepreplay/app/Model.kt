@@ -207,9 +207,11 @@ data class Macro(
 
     companion object {
         /** Goes up when the recorder changes what it saves. Tasks saved before it was tracked count as 1. */
-        const val RECORDER_VERSION = 3
+        const val RECORDER_VERSION = 4
         /** The first recorder (Replay 1.13) that never saved copies of the taps it passed on to the app. */
         const val ECHO_FREE_RECORDER = 2
+        /** The first recorder (Replay 1.15) whose Wait button doesn't restart the clock, so a step's pause includes it. */
+        const val WAIT_IN_GAP_RECORDER = 4
 
         fun fromJson(o: JSONObject): Macro {
             val arr = o.optJSONArray("steps") ?: JSONArray()
