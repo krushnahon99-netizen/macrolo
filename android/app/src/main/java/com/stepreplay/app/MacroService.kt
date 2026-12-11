@@ -105,6 +105,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private const val LINK_CHECK_MS = 1500L
         private val URL_BAR_IDS = listOf("url_bar", "location_bar_edit_text", "mozac_browser_toolbar_url_view", "url_field")
         private val HOST_PATTERN = Regex("^[\\w-]+(\\.[\\w-]+)+(:\\d+)?([/?#].*)?$")
+        private const val SYSTEM_UI = "com.android.systemui"
+        /** Android 13+ shows what was just copied in a small preview, cut to this many characters. */
+        private const val CLIP_PREVIEW_MAX = 500
+        /** How long after Clip > Paste or a menu's Paste button the box's change counts as that paste. */
+        private const val PASTE_EXPECTED_MS = 2500L
+        /** How long after a tap on a copy button the clipboard is read, once the app has copied. */
+        private const val COPY_SETTLE_MS = 700L
     }
 
     var mode = Mode.IDLE
@@ -135,9 +142,22 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private var warnedPassword = false
     private var warnedUnlocatable = false
     private var ignoreClicksUntil = 0L
-    private var ignoreTextUntil = 0L
     private var ignoreScrollUntil = 0L
     private var player: Player? = null
+
+    /** What the clipboard holds as far as Replay can tell while recording, so pasting it is recorded as a paste. */
+    private var knownClip: String? = null
+    private var knownClipAt = 0L
+    /** Until when the next change in a text box is a paste (Clip > Paste, or the Paste button of a long-press menu). */
+    private var pasteExpectedUntil = 0L
+    private var lastPreviewCheck = 0L
+
+    /** A part of a box's text that was pasted from the clipboard, starting at [start]. */
+    private class Pasted(var start: Int, val text: String)
+    /** The text of a box typed into while recording, and where clipboard pastes sit in it. */
+    private class BoxText(var text: String, val pastes: MutableList<Pasted> = mutableListOf())
+    private val boxTexts = mutableMapOf<String, BoxText>()
+    private class TextEdit(val from: Int, val removed: Int, val added: String)
 
     /** A touch caught while recording and sent on to the app, kept briefly in case it lands back on the touch layer. */
     private class SentTouch(val path: Path, val start: PointF, val durationMs: Long, val isTap: Boolean, val long: Boolean) {
@@ -209,6 +229,12 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         lastScrollTargetKey = ""
         lastWindowChangeTime = 0L
         ignoreScrollUntil = 0L
+        boxTexts.clear()
+        pasteExpectedUntil = 0L
+        knownClip = null
+        knownClipAt = 0L
+        // Replay's own screen is in front right now, the one moment Android lets it see what was copied before.
+        rememberClip(readClipboard(this))
         imeVisible = isImeOpen()
         recordingStartedAt = SystemClock.uptimeMillis()
         mode = Mode.RECORDING
@@ -263,6 +289,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             return
         }
         setClipboard(value)
+        rememberClip(value)
         addStep(describeNode(StepType.COPY, pkg, node).copy(text = "", desc = "", input = value.take(200)))
         toast("Copied: ${value.take(40)}")
     }
@@ -275,8 +302,9 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             toast("That is not a text box. Tap the box you want to paste into.")
             return
         }
-        // The paste changes the box's text; that change must not also be recorded as typing.
-        ignoreTextUntil = SystemClock.uptimeMillis() + 1500
+        // The paste changes the box's text. That change is recorded as this paste (it takes over the step added here),
+        // so typing more in the box afterwards keeps the pasted part as a paste.
+        pasteExpectedUntil = SystemClock.uptimeMillis() + PASTE_EXPECTED_MS
         field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         if (!field.performAction(AccessibilityNodeInfo.ACTION_PASTE)) toast("This app did not accept the paste")
         addStep(describeNode(StepType.PASTE, pkg, field).copy(text = ""))
@@ -311,6 +339,97 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private fun setClipboard(value: String) {
         getSystemService(ClipboardManager::class.java)
             ?.setPrimaryClip(ClipData.newPlainText("Replay", value))
+    }
+
+    private fun rememberClip(text: String?) {
+        if (text.isNullOrBlank()) return
+        knownClip = text
+        knownClipAt = SystemClock.uptimeMillis()
+    }
+
+    private val menuCopyWords by lazy {
+        setOf(getString(android.R.string.copy), "copy").map { it.lowercase() }.toSet()
+    }
+    private val menuCutWords by lazy {
+        setOf(getString(android.R.string.cut), "cut").map { it.lowercase() }.toSet()
+    }
+    private val pasteWords by lazy {
+        setOf(getString(android.R.string.paste), getString(android.R.string.paste_as_plain_text), "paste", "paste as plain text")
+            .map { it.lowercase() }.toSet()
+    }
+
+    /** "Copy", "Copy code", "Copy to clipboard", "Tap to copy": a control that puts something on the clipboard. */
+    private fun isCopyLabel(label: String): Boolean {
+        val word = label.trim().lowercase()
+        return menuCopyWords.any { w -> word == w || word.startsWith("$w ") || word.endsWith(" $w") }
+    }
+
+    /**
+     * Watches for taps that copy or paste: the Copy, Cut and Paste buttons of a long-press menu, and an app's own copy
+     * buttons ("Copy code"). Knowing what was copied lets a later paste of it be recorded as a paste.
+     */
+    private fun noteClipboardTap(node: AccessibilityNodeInfo?) {
+        if (node == null) return
+        val words = (labels(node) + visibleText(node)).map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        if (words.isEmpty()) return
+        val now = SystemClock.uptimeMillis()
+        val pkg = node.packageName?.toString().orEmpty()
+        when {
+            words.any { it in pasteWords } -> pasteExpectedUntil = now + PASTE_EXPECTED_MS
+            words.any { it in menuCutWords } -> selectedText(pkg)?.let(::rememberClip)
+            words.any { it in menuCopyWords } -> selectedText(pkg)?.let(::rememberClip) ?: learnClipboardSoon(now)
+            words.any(::isCopyLabel) -> learnClipboardSoon(now)
+        }
+    }
+
+    /** The text selected in the app right now (what a long-press menu's Copy button copies), if Android shows it. */
+    private fun selectedText(pkg: String): String? {
+        if (pkg.isEmpty()) return null
+        for (root in rootsFor(pkg)) {
+            val selected = collect(root, limit = 1500) { n ->
+                !n.isPassword && !n.text.isNullOrEmpty() && n.textSelectionStart >= 0 && n.textSelectionEnd > n.textSelectionStart
+            }
+            for (node in selected) {
+                val text = node.text?.toString() ?: continue
+                val start = node.textSelectionStart.coerceIn(0, text.length)
+                val end = node.textSelectionEnd.coerceIn(start, text.length)
+                text.substring(start, end).takeIf { it.isNotBlank() }?.let { return it }
+            }
+        }
+        return null
+    }
+
+    /** Learns what a copy button just copied: from Android's "copied" preview, or by reading the clipboard. */
+    private fun learnClipboardSoon(tappedAt: Long) {
+        handler.postDelayed({
+            if (mode != Mode.RECORDING || knownClipAt >= tappedAt) return@postDelayed
+            clipboardPreview()?.let {
+                rememberClip(it)
+                return@postDelayed
+            }
+            // Taking focus would close the keyboard, so the clipboard is only read this way while it is down.
+            if (keyboardShowing()) return@postDelayed
+            bar.readClipboardWithFocus { text ->
+                if (mode == Mode.RECORDING && knownClipAt < tappedAt) rememberClip(text)
+            }
+        }, COPY_SETTLE_MS)
+    }
+
+    /** The copied text in Android's "copied" preview at the bottom of the screen (Android 13 and later), if showing. */
+    private fun clipboardPreview(): String? = windows.asSequence()
+        .mapNotNull { it.root }
+        .filter { it.packageName?.toString() == SYSTEM_UI }
+        .flatMap { it.findAccessibilityNodeInfosByViewId("$SYSTEM_UI:id/text_preview").asSequence() }
+        .firstOrNull { it.isVisibleToUser }
+        ?.text?.toString()
+        ?.takeIf { it.isNotBlank() && !it.equals("copied", ignoreCase = true) }
+
+    private fun checkClipboardPreview() {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastPreviewCheck < 300L) return
+        lastPreviewCheck = now
+        // The preview is cut short for long text, so a full copy already known starts with it.
+        clipboardPreview()?.takeIf { knownClip?.startsWith(it) != true }?.let(::rememberClip)
     }
 
     fun stopRecording() {
@@ -461,6 +580,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     private fun recordTouchAt(x: Float, y: Float, durationMs: Long) {
         val node = touchedNode(x.toInt(), y.toInt())
+        // Before the touch reaches the app: a menu's Copy button clears the selection it copies.
+        noteClipboardTap(node)
         val pkg = node?.packageName?.toString().orEmpty()
         val long = durationMs >= ViewConfiguration.getLongPressTimeout()
         val recordedHold = if (long) durationMs.coerceIn(500L, MAX_HOLD_MS) else 0L
@@ -801,6 +922,35 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }.getOrDefault(false)
     }
 
+    /** The keyboard connection (Android 13 and later), when it is connected to a box in [node]'s app. */
+    private fun keyboardConnectionFor(node: AccessibilityNodeInfo): android.accessibilityservice.InputMethod.AccessibilityInputConnection? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        val ime = runCatching { inputMethod }.getOrNull() ?: return null
+        val boxPkg = ime.currentInputEditorInfo?.packageName
+        if (boxPkg != null && boxPkg != node.packageName?.toString()) return null
+        return ime.currentInputConnection
+    }
+
+    /** Pastes the clipboard through the keyboard connection, for apps that ignore Android's paste command. */
+    private fun keyboardPaste(node: AccessibilityNodeInfo): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        val connection = keyboardConnectionFor(node) ?: return false
+        return runCatching { connection.performContextMenuAction(android.R.id.paste); true }.getOrDefault(false)
+    }
+
+    /** Replaces a box's text through the keyboard connection, which leaves the clipboard untouched. */
+    private fun keyboardReplaceText(node: AccessibilityNodeInfo, text: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        val connection = keyboardConnectionFor(node) ?: return false
+        val showingHint = node.isShowingHintText
+        val length = if (showingHint) 0 else node.text?.length ?: 0
+        return runCatching {
+            connection.setSelection(0, length)
+            connection.commitText(text, 1, null)
+            true
+        }.getOrDefault(false)
+    }
+
     /** How tall the strip under the keyboard is with gesture navigation (it holds the hide and switch-keyboard buttons). */
     private fun navigationInset(): Int {
         val fromWindow = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -840,6 +990,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             onWindowsChanged()
             checkForeground(null)
+            checkClipboardPreview()
             return
         }
         val pkg = event.packageName?.toString() ?: return
@@ -857,9 +1008,12 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 lastLayoutChangeAt = now
                 checkForeground(pkg)
             }
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> if (pkg !in ignoredPkgs) {
-                lastClickTime = SystemClock.uptimeMillis()
-                addReportedClick(describe(StepType.CLICK, pkg, event))
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                noteClipboardTap(event.source)
+                if (pkg !in ignoredPkgs) {
+                    lastClickTime = SystemClock.uptimeMillis()
+                    addReportedClick(describe(StepType.CLICK, pkg, event))
+                }
             }
             AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> if (pkg !in ignoredPkgs) {
                 lastClickTime = SystemClock.uptimeMillis()
@@ -1145,7 +1299,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         val typed = recorded.indices
             .filter { i ->
                 val s = recorded[i]
-                s.type == StepType.SET_TEXT && s.input.trim().length >= 2 && (s.pkg == step.pkg || s.pkg.isEmpty())
+                s.type == StepType.SET_TEXT && s.input.trim().length >= 2 && !s.input.contains(CLIP_MARK) &&
+                    (s.pkg == step.pkg || s.pkg.isEmpty())
             }
             .filter { i ->
                 val after = recorded.drop(i + 1).firstOrNull { it.type != StepType.WAIT && it.type != StepType.SET_TEXT }
@@ -1373,7 +1528,6 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     }
 
     private fun recordText(pkg: String, event: AccessibilityEvent) {
-        if (SystemClock.uptimeMillis() < ignoreTextUntil) return
         val node = event.source
         if (node?.isPassword == true || event.isPassword) {
             if (!warnedPassword) {
@@ -1388,7 +1542,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         if (!typing) return
         val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node?.isShowingHintText == true
         val value = if (showingHint) "" else node?.text?.toString() ?: event.text.joinToString("")
-        val step = describe(StepType.SET_TEXT, pkg, event).copy(text = "", input = value)
+        val described = describe(StepType.SET_TEXT, pkg, event)
+        val step = described.copy(text = "", input = textWithPastes(described, event, value))
         val last = recorded.lastOrNull()
         val sameBox = last != null && last.type == StepType.SET_TEXT && last.pkg == step.pkg && last.viewId == step.viewId
         if (sameBox && value.isEmpty() && last!!.input.length >= 2) {
@@ -1405,11 +1560,100 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             }
             if (!typedHere || SystemClock.uptimeMillis() - lastClickTime < 1500L) return
         }
-        if (last != null && last.type == StepType.SET_TEXT && last.sameTarget(step)) {
+        // Clip > Paste added its step before the box changed; the change it caused takes that step over.
+        val sameBoxPaste = last != null && last.type == StepType.PASTE && last.pkg == step.pkg &&
+            last.viewId == step.viewId && step.input.contains(CLIP_MARK)
+        if (last != null && ((last.type == StepType.SET_TEXT && last.sameTarget(step)) || sameBoxPaste)) {
             replaceLast(step.copy(delayMs = last.delayMs))
         } else {
             addStep(step)
         }
+    }
+
+    /**
+     * The box's text with every part pasted from the clipboard swapped for [CLIP_MARK]. Pastes with the keyboard (its
+     * clipboard strip or panel), the long-press menu or Clip > Paste are all caught, so the task pastes whatever the
+     * clipboard holds when it runs (what it copied itself) instead of typing the words pasted while recording.
+     */
+    private fun textWithPastes(step: Step, event: AccessibilityEvent, value: String): String {
+        val key = "${step.pkg}|${step.viewId}|" + if (step.viewId.isEmpty()) step.nodePath else ""
+        val box = boxTexts.getOrPut(key) { BoxText(event.beforeText?.toString().orEmpty()) }
+        val before = box.text
+        textEdit(before, value, event)?.let { edit ->
+            val editEnd = edit.from + edit.removed
+            // Typing inside a pasted part changes it into ordinary typed words.
+            box.pastes.removeAll { it.start < editEnd && it.start + it.text.length > edit.from }
+            box.pastes.forEach { if (it.start >= editEnd) it.start += edit.added.length - edit.removed }
+            pastedPart(edit, before)?.let { (offset, text) -> box.pastes += Pasted(edit.from + offset, text) }
+        }
+        box.text = value
+        box.pastes.removeAll { !value.regionMatches(it.start, it.text, 0, it.text.length) }
+        if (box.pastes.isEmpty()) return value
+        val marked = StringBuilder()
+        var at = 0
+        for (paste in box.pastes.sortedBy { it.start }) {
+            if (paste.start < at) continue
+            marked.append(value, at, paste.start).append(CLIP_MARK)
+            at = paste.start + paste.text.length
+        }
+        return marked.append(value, at, value.length).toString()
+    }
+
+    /** What changed between two texts of a box: where, how many characters went, and what came in. */
+    private fun textEdit(before: String, after: String, event: AccessibilityEvent): TextEdit? {
+        if (before == after) return null
+        val from = event.fromIndex
+        val removed = event.removedCount
+        val added = event.addedCount
+        val reported = from >= 0 && removed >= 0 && added >= 0 &&
+            event.beforeText?.toString() == before &&
+            from + removed <= before.length && from + added <= after.length &&
+            before.length - removed + added == after.length &&
+            before.regionMatches(0, after, 0, from) &&
+            before.regionMatches(from + removed, after, from + added, before.length - from - removed)
+        if (reported) return TextEdit(from, removed, after.substring(from, from + added))
+        val most = minOf(before.length, after.length)
+        var start = 0
+        while (start < most && before[start] == after[start]) start++
+        var end = 0
+        while (end < most - start && before[before.length - 1 - end] == after[after.length - 1 - end]) end++
+        return TextEdit(start, before.length - start - end, after.substring(start, after.length - end))
+    }
+
+    /** Where in an edit's new characters the clipboard was pasted, and what was pasted, or null for typing. */
+    private fun pastedPart(edit: TextEdit, before: String): Pair<Int, String>? {
+        val chunk = edit.added
+        if (chunk.isBlank()) return null
+        if (SystemClock.uptimeMillis() < pasteExpectedUntil) {
+            pasteExpectedUntil = 0L
+            rememberClip(chunk)
+            return 0 to chunk
+        }
+        if (chunk.trim().length < 2) return null
+        // A word the keyboard finished or corrected replaces the letters typed so far: that is typing, not a paste.
+        val replaced = before.substring(edit.from, edit.from + edit.removed).trim()
+        if (replaced.isNotEmpty() && !replaced.contains(' ') && chunk.trim().startsWith(replaced, ignoreCase = true)) {
+            return null
+        }
+        clipMatch(chunk, knownClip)?.let { return it }
+        // Something copied without Replay noticing: Android's "copied" preview may still show it, and older Android
+        // versions let Replay read the clipboard directly.
+        val fresh = clipboardPreview() ?: readClipboard(this) ?: return null
+        if (fresh == knownClip) return null
+        rememberClip(fresh)
+        return clipMatch(chunk, fresh)
+    }
+
+    private fun clipMatch(chunk: String, clip: String?): Pair<Int, String>? {
+        val wanted = clip?.trim().orEmpty()
+        if (wanted.length < 2) return null
+        val at = chunk.indexOf(wanted)
+        // Keyboards may add a space or a new line next to what they paste.
+        if (at >= 0 && chunk.length - wanted.length <= 2) return at to wanted
+        // Android's "copied" preview holds only the start of a long copy.
+        val trimmed = chunk.trim()
+        if (wanted.length >= CLIP_PREVIEW_MAX && trimmed.startsWith(wanted)) return chunk.indexOf(trimmed) to trimmed
+        return null
     }
 
     private fun findScrollableAncestor(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
@@ -2255,7 +2499,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 StepType.HOME -> { performGlobalAction(GLOBAL_ACTION_HOME); advance(true) }
                 StepType.RECENTS -> { performGlobalAction(GLOBAL_ACTION_RECENTS); advance(true) }
                 StepType.WAIT -> advance(true)
-                StepType.CLICK, StepType.LONG_CLICK -> click(step, deadline)
+                StepType.CLICK, StepType.LONG_CLICK -> {
+                    // An app's own copy button puts something new on the clipboard; pastes after it use that.
+                    if (isCopyLabel(step.text) || isCopyLabel(step.desc)) lastCopied = null
+                    click(step, deadline)
+                }
                 StepType.SET_TEXT -> type(step, deadline)
                 StepType.ENTER -> enter(step, deadline)
                 StepType.SCROLL -> scroll(step, deadline)
@@ -2324,6 +2572,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                         }
                         ok = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
                     }
+                    if (!ok) ok = keyboardPaste(field)
                     advance(ok)
                 }
                 now() < deadline -> later(pollMs()) { paste(step, deadline) }
@@ -2991,6 +3240,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private fun type(step: Step, deadline: Long, triedOpening: Boolean = false) {
             val node = findEditable(step)
             when {
+                node != null && step.input.contains(CLIP_MARK) -> typeWithClipboard(node, step.input.split(CLIP_MARK))
                 node != null -> {
                     val args = Bundle().apply {
                         putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, step.input)
@@ -3022,12 +3272,76 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
 
         /**
-         * Some boxes (in apps drawn with their own toolkit) say they took the text but stay empty. Those get the text
-         * pasted in instead, replacing whatever the box held.
+         * Types a box's text where parts were pasted while recording: the typed words go in as recorded, and the
+         * clipboard is pasted into each pasted spot, so the box gets what this run copied, not what was pasted back then.
          */
-        private fun confirmTyped(node: AccessibilityNodeInfo, input: String, accepted: Boolean) {
+        private fun typeWithClipboard(node: AccessibilityNodeInfo, parts: List<String>) {
+            val typed = parts.joinToString("")
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            lastTyped = node
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, typed)
+            })
+            // From the last spot to the first, so a paste doesn't move the spots still to come.
+            for (i in parts.size - 2 downTo 0) {
+                val at = parts.subList(0, i + 1).sumOf { it.length }
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, at)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, at)
+                })
+                if (!node.performAction(AccessibilityNodeInfo.ACTION_PASTE)) keyboardPaste(node)
+            }
+            later(300) { confirmPasted(node, parts) }
+        }
+
+        private fun confirmPasted(node: AccessibilityNodeInfo, parts: List<String>) {
+            // The box went away once filled (a code box that sends itself): the paste did its job.
+            if (!node.refresh()) {
+                advance(true)
+                return
+            }
+            val typed = parts.joinToString("")
+            val shown = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
+            if (shown.length > typed.length && showsInOrder(shown, parts)) {
+                advance(true)
+                return
+            }
+            // The app took no paste (or the clipboard was empty): put in what this run copied itself, if anything.
+            val copied = lastCopied
+            if (copied == null) {
+                advance(false)
+                return
+            }
+            val full = parts.joinToString(copied)
+            val accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, full)
+            })
+            later(300) { confirmTyped(node, full, accepted) }
+        }
+
+        private fun showsInOrder(shown: String, parts: List<String>): Boolean {
+            var from = 0
+            for (part in parts) {
+                if (part.isEmpty()) continue
+                val at = shown.indexOf(part, from)
+                if (at < 0) return false
+                from = at + part.length
+            }
+            return true
+        }
+
+        /**
+         * Some boxes (in apps drawn with their own toolkit) say they took the text but stay empty. Those get the text
+         * through the keyboard connection, or else pasted in, replacing whatever the box held.
+         */
+        private fun confirmTyped(node: AccessibilityNodeInfo, input: String, accepted: Boolean, triedKeyboard: Boolean = false) {
             if (input.isEmpty() || !node.refresh() || shows(node, input)) {
                 advance(accepted || input.isEmpty())
+                return
+            }
+            // The keyboard connection leaves the clipboard alone, so a paste later in the task still gets what it copied.
+            if (!triedKeyboard && keyboardReplaceText(node, input)) {
+                later(300) { confirmTyped(node, input, accepted, triedKeyboard = true) }
                 return
             }
             setClipboard(input)
@@ -3040,6 +3354,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 })
             }
             node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            // Put back what the task copied, so a later paste gets that and not these typed words.
+            lastCopied?.let(::setClipboard)
             later(300) { advance(node.refresh() && shows(node, input)) }
         }
 

@@ -33,7 +33,9 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 
 - While recording, tap **Clip** on the floating bar, then **Copy** and tap the text you want (a code, an address, a price). When the task runs, Replay copies whatever that spot shows at that moment, so changing values like one-time codes stay current.
 - Tap **Clip > Paste**, then tap the text box to paste the clipboard into it. Replay pastes whatever is on the clipboard when the task runs.
-- Pasting with the keyboard or the long-press menu is recorded as typing the exact words, so use **Clip > Paste** when the text should change from run to run.
+- Pasting the normal way works too (since Replay 1.14): the clipboard chip on the keyboard's suggestion strip, the keyboard's clipboard panel, or **Paste** in the long-press menu. Replay notices that you pasted what was copied and saves it as **Paste clipboard** (or **Type "... [clipboard] ..."** when you typed around it). When the task runs, Replay pastes what it copied in that run, not the words you pasted while recording.
+- Replay knows what's on the clipboard from **Clip > Copy**, from **Copy**/**Cut** in a long-press menu, and from an app's own copy buttons (like **Copy code**). After such a button, Android 12 and later may show "Replay pasted from your clipboard": that's Replay checking what was copied so it can tell a paste apart from typing.
+- When Replay has to fall back on the clipboard to type into a stubborn text box, it puts back what the task copied right after, so a later paste still gets the copied text.
 
 ## Search bars
 
