@@ -74,6 +74,10 @@ class MacroService : AccessibilityService() {
         private const val TAP_MS = 80L
         /** A tap this soon after a tap on the same thing is a repeat (a double tap, or a tap on a slow screen). */
         private const val REPEAT_TAP_MS = 1500L
+private const val TAP_REACTION_MS = 1200L
+private const val TAP_REACTION_POLL_MS = 150L
+/** Words phones put on the second copy of an app: "(Clone)", "Dual", "Parallel", "Twin", "Work", "(2)". */
+private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|work)\\b|\\(2\\)|\\s2$|क्लोन")
         private val ENTER_KEY_LABELS = setOf("enter", "return", "search", "go", "done", "send", "next", "submit", "↵", "⏎")
         /** Where Chrome and Android WebViews (the Google app's results too) put the address a link points to. */
         private const val TARGET_URL_KEY = "AccessibilityNodeInfo.targetUrl"
@@ -850,7 +854,17 @@ class MacroService : AccessibilityService() {
             ) {
                 recorded.removeAt(recorded.lastIndex)
             }
-            addStep(Step(StepType.LAUNCH_APP, pkg = pkg, fresh = true, desc = iconName.take(200)))
+            // Where the icon sat tells two icons with the same name apart (a cloned app often keeps the plain name).
+            addStep(
+                Step(
+                    StepType.LAUNCH_APP, pkg = pkg, fresh = true, desc = iconName.take(200),
+                    bounds = lastHomeTap?.bounds ?: Rect(),
+                    tapX = lastHomeTap?.tapX ?: -1f,
+                    tapY = lastHomeTap?.tapY ?: -1f,
+                    screenW = lastHomeTap?.screenW ?: 0,
+                    screenH = lastHomeTap?.screenH ?: 0,
+                ),
+            )
             return
         }
         val causedByAction = lastAction != null &&
@@ -1424,6 +1438,28 @@ class MacroService : AccessibilityService() {
         return roots.filter { it.packageName?.toString() == pkg }
     }
 
+    /**
+     * A fingerprint of what the app shows: its windows and the words, places and states of what is visible in them.
+     * Replay's own bar and tap rings are left out, so only a change in the app itself alters it.
+     */
+    private fun screenSignature(pkg: String): Int {
+        var hash = windows.filter { it.root?.packageName?.toString() != packageName }.map { it.id }.sorted().hashCode()
+        val r = Rect()
+        rootsFor(pkg).forEach { root ->
+            collect(root, limit = 800) { n ->
+                if (n.isVisibleToUser) {
+                    n.getBoundsInScreen(r)
+                    hash = 31 * hash + (n.text?.toString()?.hashCode() ?: 0)
+                    hash = 31 * hash + (n.contentDescription?.toString()?.hashCode() ?: 0)
+                    hash = 31 * hash + r.hashCode()
+                    hash = 31 * hash + (if (n.isChecked) 1 else 0) + (if (n.isSelected) 2 else 0) + (if (n.isFocused) 4 else 0)
+                }
+                false
+            }
+        }
+        return hash
+    }
+
     /** True once an app has finished showing a blank/logo splash screen and rendered real controls. */
     private fun isAppUiReady(pkg: String): Boolean {
         val roots = rootsFor(pkg)
@@ -1649,6 +1685,26 @@ class MacroService : AccessibilityService() {
             return null
         }
         return anchor
+    }
+
+    /**
+     * True when the control a finger at [point] would press shows words, and none of them are the recorded label.
+     * An unlabelled control (an icon) could still be the recorded element, so it doesn't count as something else.
+     */
+    private fun spotHoldsSomethingElse(step: Step, point: PointF): Boolean {
+        val wanted = listOf(step.text, step.desc).map { it.trim() }.filter { it.isNotEmpty() }
+        if (wanted.isEmpty()) return false
+        val x = point.x.toInt()
+        val y = point.y.toInt()
+        val root = topWindowAt(x, y)?.root ?: return false
+        val pressed = touchTargetIn(root, x, y)?.takeIf { !coversHalfScreen(it) } ?: return false
+        val words = collect(pressed, limit = 200) { it.isVisibleToUser }
+            .flatMap(::labels)
+            .filter { it.length >= 2 }
+        if (words.isEmpty()) return false
+        return words.none { w ->
+            wanted.any { want -> w.equals(want, ignoreCase = true) || w.contains(want, ignoreCase = true) || want.contains(w, ignoreCase = true) }
+        }
     }
 
     private fun mentionsSearch(value: String?) = value?.contains("search", ignoreCase = true) == true
@@ -2029,6 +2085,7 @@ class MacroService : AccessibilityService() {
             jumped = false
             regrabs = 0
             pickedCopy = false
+            triedHomeIcon = false
             if (step.type != StepType.WAIT) {
                 seekForward = skippedForward ?: true
                 seekSoon = skippedForward != null || step.created.isNotEmpty()
@@ -2138,21 +2195,30 @@ class MacroService : AccessibilityService() {
 
         private fun waitForApp(pkg: String, deadline: Long, enteredAt: Long = 0L, launched: Step? = null) {
             val inApp = rootInActiveWindow?.packageName?.toString() == pkg || rootsFor(pkg).isNotEmpty()
-            if (!inApp && launched != null && !pickedCopy && pickAppCopy(launched)) pickedCopy = true
+            var until = deadline
+            if (!inApp && launched != null && !pickedCopy && pickAppCopy(launched)) {
+                pickedCopy = true
+                // Choosing the copy (and maybe going back to the home screen for its icon) takes a few seconds.
+                until = deadline + 5000
+            }
             val firstSeen = if (inApp && enteredAt == 0L) now() else enteredAt
             val uiReady = inApp && (isAppUiReady(pkg) || now() - firstSeen >= 3500L)
             when {
                 uiReady -> later(paced(400, 200)) { advance(true) }
-                now() < deadline -> later(pollMs()) { waitForApp(pkg, deadline, firstSeen, launched) }
+                now() < until -> later(pollMs()) { waitForApp(pkg, until, firstSeen, launched) }
                 else -> advance(inApp)
             }
         }
 
         private var pickedCopy = false
+        private var triedHomeIcon = false
 
         /**
-         * Phones that run two copies of an app (App Cloner, Dual Apps, Parallel Apps) ask which one to open. Picks the
-         * copy whose name matches the home screen icon tapped while recording, otherwise the original.
+         * Phones that run two copies of an app (App Cloner, Dual Apps, Parallel Apps) ask which one to open. The
+         * recorded home screen icon decides. When its name marks it as the copy (or names it some other way), the
+         * matching choice is tapped. Many launchers show the clone under the plain app name, so a plain name says
+         * nothing: then the same icon is tapped on the home screen again, which opens exactly the copy that was
+         * recorded.
          */
         private fun pickAppCopy(step: Step): Boolean {
             val label = appLabel(this@MacroService, step.pkg).trim()
@@ -2170,13 +2236,71 @@ class MacroService : AccessibilityService() {
             if (options.size < 2) return false
             val icon = step.desc.trim()
             val extra = icon.replace(label, "", ignoreCase = true).trim(' ', '(', ')', '-', ':', ',')
+            val markedCopy = { name: String -> isCopyName(name.replace(label, " ", ignoreCase = true)) }
+            val named = when {
+                markedCopy(icon) -> options.firstOrNull { markedCopy(it.second) }
+                extra.isNotEmpty() && !icon.equals(label, ignoreCase = true) ->
+                    options.firstOrNull { it.second.contains(extra, ignoreCase = true) }
+                else -> null
+            }
+            if (named != null) {
+                clickNode(touchableAround(named.first) ?: named.first, long = false) {}
+                return true
+            }
+            if (icon.isNotEmpty() && !triedHomeIcon) {
+                triedHomeIcon = true
+                openFromHomeIcon(step)
+                return true
+            }
             val pick = options.firstOrNull { it.second.equals(icon, ignoreCase = true) }
-                ?: options.firstOrNull { extra.isNotEmpty() && it.second.contains(extra, ignoreCase = true) }
                 ?: options.minByOrNull { it.second.length }
                 ?: return false
             clickNode(touchableAround(pick.first) ?: pick.first, long = false) {}
             return true
         }
+
+        /**
+         * Closes the "which copy" question, goes to the home screen and taps the icon tapped while recording. If the
+         * icon isn't on the home screen, the app is asked for again and the copy is picked by name instead.
+         */
+        private fun openFromHomeIcon(step: Step) {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            later(900) {
+                val icon = homeIcon(step)
+                if (icon != null) {
+                    clickNode(touchableAround(icon) ?: icon, long = false) {}
+                    return@later
+                }
+                val intent = packageManager.getLaunchIntentForPackage(step.pkg)
+                    ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                if (intent != null && runCatching { startActivity(intent) }.isSuccess) pickedCopy = false
+            }
+        }
+
+        /** The home screen icon named like the recorded one; of several, the one nearest the recorded spot. */
+        private fun homeIcon(step: Step): AccessibilityNodeInfo? {
+            val name = step.desc.trim()
+            if (name.isEmpty()) return null
+            val shortened = Regex("(…|\\.\\.\\.)$")
+            val matches = launcherPkgs.flatMap { rootsFor(it) }.flatMap { root ->
+                collect(root, limit = 2000) { n ->
+                    n.isVisibleToUser && labels(n).any { l ->
+                        l.equals(name, ignoreCase = true) ||
+                            (shortened.containsMatchIn(l) && l.length > 4 &&
+                                name.startsWith(l.replace(shortened, ""), ignoreCase = true))
+                    }
+                }
+            }.filter { onScreen(it) }
+            if (matches.size <= 1) return matches.firstOrNull()
+            val spot = recordedTapPoint(step) ?: return matches.first()
+            val r = Rect()
+            return matches.minByOrNull { n ->
+                n.getBoundsInScreen(r)
+                hypot((r.exactCenterX() - spot.x).toDouble(), (r.exactCenterY() - spot.y).toDouble())
+            }
+        }
+
+        private fun isCopyName(name: String): Boolean = COPY_NAME.containsMatchIn(name)
 
         private fun click(
             step: Step,
@@ -2244,7 +2368,9 @@ class MacroService : AccessibilityService() {
                     } else {
                         null
                     }
-                    clickNode(node, long, step, onGone = lookAgain) { advance(true) }
+                    clickNode(node, long, step, onGone = lookAgain) {
+                        confirmTap(step, node, long, now() + TAP_REACTION_MS, retried = false)
+                    }
                 }
                 // A repeat of the tap just made (a double tap, or a tap while the screen was slow): its target has
                 // usually moved on with the first tap, so don't spend the whole timeout searching for it.
@@ -2287,6 +2413,9 @@ class MacroService : AccessibilityService() {
                 step.context.isNotEmpty() -> advance(false)
                 search -> openSearch(step, null)
                 fallbackPoint == null -> advance(false)
+                // The labelled element never showed up and its old spot now holds something else (another list item,
+                // another button): tapping there would open the wrong thing, so the step is skipped instead.
+                spotHoldsSomethingElse(step, fallbackPoint) -> advance(false)
                 else -> {
                     bar.showTapIndicator(fallbackPoint.x, fallbackPoint.y, R.color.primary)
                     tap(fallbackPoint.x, fallbackPoint.y, long, step.holdMs) { ok ->
@@ -2518,11 +2647,16 @@ class MacroService : AccessibilityService() {
                 val preferred = if (step != null) resolveTapPoint(step, node) else tapPoint(node)
                 val point = preferred?.let { safePoint(node, it) }
                 val holdMs = step?.holdMs ?: 0L
+                tapSignature = screenSignature(step?.pkg ?: node.packageName?.toString().orEmpty())
+                lastTapGesture = point != null
                 when {
                     point != null -> {
                         bar.showTapIndicator(point.x, point.y, R.color.primary)
                         tap(point.x, point.y, long, holdMs) { ok ->
-                            if (!ok) performClickAction(node, long)
+                            if (!ok) {
+                                lastTapGesture = false
+                                performClickAction(node, long)
+                            }
                             done()
                         }
                     }
@@ -2533,11 +2667,58 @@ class MacroService : AccessibilityService() {
                     // Still covered: the accessibility click reaches exactly this element without touching what's on top.
                     performClickAction(node, long) -> done()
                     preferred != null -> {
+                        lastTapGesture = true
                         bar.showTapIndicator(preferred.x, preferred.y, R.color.primary)
                         tap(preferred.x, preferred.y, long, holdMs) { done() }
                     }
                     else -> done()
                 }
+            }
+        }
+
+        private var tapSignature = 0
+        private var lastTapGesture = true
+
+        /**
+         * A tap the app swallowed (sent while the screen was still busy, or a control that ignores one kind of tap)
+         * leaves the screen exactly as it was. When that happens and what the next step needs still isn't there, the
+         * element is pressed once more the other way: the accessibility click after a finger tap, or a finger tap
+         * after the accessibility click.
+         */
+        private fun confirmTap(step: Step, node: AccessibilityNodeInfo, long: Boolean, until: Long, retried: Boolean) {
+            if (cancelled) return
+            if (long || screenSignature(step.pkg) != tapSignature || !nextStepMissing()) {
+                advance(true)
+                return
+            }
+            if (now() < until) {
+                later(TAP_REACTION_POLL_MS) { confirmTap(step, node, long, until, retried) }
+                return
+            }
+            if (retried || !node.refresh() || !node.isVisibleToUser) {
+                advance(true)
+                return
+            }
+            val point = tapPoint(node)?.let { safePoint(node, it) }
+            val viaAction = lastTapGesture && performClickAction(node, long = false)
+            if (!viaAction && point != null) {
+                bar.showTapIndicator(point.x, point.y, R.color.primary)
+                tap(point.x, point.y, long = false) { }
+            } else if (!viaAction) {
+                advance(true)
+                return
+            }
+            later(TAP_REACTION_POLL_MS) { confirmTap(step, node, long, now() + TAP_REACTION_MS, retried = true) }
+        }
+
+        /** True when what the next step works on (a text box to type in, a labelled element to tap) isn't on screen. */
+        private fun nextStepMissing(): Boolean {
+            val next = macro.steps.drop(index + 1).firstOrNull { it.type != StepType.WAIT } ?: return false
+            return when (next.type) {
+                StepType.SET_TEXT -> next.input.isNotEmpty() && findEditable(next) == null
+                StepType.CLICK, StepType.LONG_CLICK ->
+                    next.hasIdentity && next.link.isEmpty() && !isSearchStep(next) && findTarget(next, strict = true) == null
+                else -> false
             }
         }
 
