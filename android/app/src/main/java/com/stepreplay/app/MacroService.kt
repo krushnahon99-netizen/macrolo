@@ -68,6 +68,12 @@ class MacroService : AccessibilityService() {
         private const val JUMP_MOVE_MS = 150L
         private const val ENTER_CHECK_MS = 900L
         private const val MIN_PAUSE_MS = 120L
+        /** The shortest pause before a step on replay at 1x, so a screen has a moment to react to the step before. */
+        private const val MIN_STEP_GAP_MS = 350L
+        /** Long pauses are waited out in ticks this long, so the bar can count down and a speed change applies at once. */
+        private const val WAIT_TICK_MS = 1000L
+        /** Pauses at least this long show the time left on the bar, so a long wait doesn't look stuck. */
+        private const val COUNTDOWN_FROM_MS = 3000L
         /** How often a found element is re-measured before tapping, until it stops moving (screens slide in). */
         private const val SETTLE_CHECK_MS = 120L
         private const val MAX_SETTLE_CHECKS = 12
@@ -475,15 +481,18 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         val now = SystemClock.uptimeMillis()
         val delay = if (step.type == StepType.WAIT) step.delayMs else now - lastStepTime
         recorded.add(step.copy(delayMs = delay))
-        lastStepTime = now
+        // A Wait doesn't restart the clock: the next step keeps the whole time that really passed since the step
+        // before, and replay counts the Wait as part of it.
+        if (step.type != StepType.WAIT) lastStepTime = now
         if (step.type != StepType.SCROLL && step.type != StepType.WAIT) lastActionAt = now
         bar.setStatus(recordingStatus())
     }
 
     private fun replaceLast(step: Step) {
         recorded[recorded.lastIndex] = step
-        lastStepTime = SystemClock.uptimeMillis()
-        if (step.type != StepType.SCROLL && step.type != StepType.WAIT) lastActionAt = lastStepTime
+        val now = SystemClock.uptimeMillis()
+        if (step.type != StepType.WAIT) lastStepTime = now
+        if (step.type != StepType.SCROLL && step.type != StepType.WAIT) lastActionAt = now
         bar.setStatus(recordingStatus())
     }
 
@@ -2456,9 +2465,44 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 return
             }
             bar.setStatus(status())
-            // Waits added with the Wait button are kept as they are: they were asked for on purpose.
-            val wait = if (step.type == StepType.WAIT) step.delayMs else paced(step.delayMs.coerceIn(350L, 2500L))
-            later(wait) { execute(step, now() + FIND_TIMEOUT_MS) }
+            // Waits added with the Wait button are kept as they are: they were asked for on purpose. Every other pause
+            // is the time that really passed while recording, however long, shortened only by the chosen speed.
+            val run = { execute(step, now() + FIND_TIMEOUT_MS) }
+            if (step.type == StepType.WAIT) waitOut(step.delayMs, scaled = false, done = run)
+            else waitOut((step.delayMs - waitedJustBefore()).coerceAtLeast(MIN_STEP_GAP_MS), scaled = true, done = run)
+        }
+
+        /** Wait button pauses right before the current step, which newer recordings count inside the step's own pause. */
+        private fun waitedJustBefore(): Long {
+            if (macro.recorder < Macro.WAIT_IN_GAP_RECORDER) return 0L
+            var waited = 0L
+            var i = index - 1
+            while (i >= 0 && macro.steps[i].type == StepType.WAIT) waited += macro.steps[i--].delayMs
+            return waited
+        }
+
+        /**
+         * Waits out a pause of [ms], one tick at a time, so a long pause counts down on the bar and a speed change
+         * applies to the rest of it at once. A [scaled] pause is recorded time, shortened for the chosen speed.
+         */
+        private fun waitOut(ms: Long, scaled: Boolean, counting: Boolean = false, done: () -> Unit) {
+            val left = if (scaled) paced(ms) else ms
+            val countdown = counting || left >= COUNTDOWN_FROM_MS
+            if (countdown) bar.setStatus("${status()}  Wait ${timeLeft(left)}")
+            if (left <= WAIT_TICK_MS) {
+                later(left) {
+                    if (countdown) bar.setStatus(status())
+                    done()
+                }
+                return
+            }
+            val used = if (scaled) WAIT_TICK_MS * speed else WAIT_TICK_MS
+            later(WAIT_TICK_MS) { waitOut(ms - used, scaled, countdown, done) }
+        }
+
+        private fun timeLeft(ms: Long): String {
+            val seconds = (ms + 999) / 1000
+            return if (seconds < 60) "${seconds}s" else "%d:%02d".format(seconds / 60, seconds % 60)
         }
 
         private fun advance(ok: Boolean) {
