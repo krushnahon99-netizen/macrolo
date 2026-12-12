@@ -52,6 +52,12 @@ class MacroService : AccessibilityService() {
         private const val POLL_MS = 300L
         private const val SCROLL_BURST_MS = 700L
         private const val SCROLL_STEP_INTERVAL_MS = 750L
+        /** How long a list goes on scrolling by itself after the finger lifts from a swipe (a fling). */
+        private const val SWIPE_FLING_MS = 2500L
+        /** The longest scroll events arriving close together after a swipe still count as that swipe's fling. */
+        private const val SWIPE_FLING_CAP_MS = 6000L
+        /** With Tap off, how long a web page counts as still moving by itself after a tap (pages load slowly). */
+        private const val WEB_SETTLE_MS = 2500L
         private const val START_RECORDING_GRACE_MS = 650L
         private const val LONG_PRESS_THRESHOLD_MS = 450L
         private const val MAX_HOLD_MS = 3000L
@@ -122,6 +128,12 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private const val PASTE_EXPECTED_MS = 2500L
         /** How long after a tap on a copy button the clipboard is read, once the app has copied. */
         private const val COPY_SETTLE_MS = 700L
+        /**
+         * How long a scroll that only leads to a copy waits for the text to show up before scrolling: a web page often
+         * is still loading the email when the scroll's turn comes.
+         */
+        private const val COPY_READY_WEB_MS = 4000L
+        private const val COPY_READY_MS = 1000L
     }
 
     var mode = Mode.IDLE
@@ -137,6 +149,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private var scrollCountUpdatedAt = 0L
     private var lastScrollPos = -1
     private var lastScrollTargetKey = ""
+    /** Until when scroll events come from the person's last swipe, its fling included. Only used while Tap is on. */
+    private var swipeScrollUntil = 0L
+    private var swipeScrollCap = 0L
+    /** Which way the last swipe moved the content: true for further down or along (finger moving up or left). */
+    private var swipeForward = true
     private var lastClickTime = 0L
     private var lastBackTime = 0L
     private var lastWindowChangeTime = 0L
@@ -267,6 +284,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         scrollCountUpdatedAt = 0L
         lastScrollPos = -1
         lastScrollTargetKey = ""
+        swipeScrollUntil = 0L
+        swipeScrollCap = 0L
         lastWindowChangeTime = 0L
         ignoreScrollUntil = 0L
         boxTexts.clear()
@@ -400,6 +419,55 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             depth++
         }
         return false
+    }
+
+    /**
+     * Text elements next to an element labelled [label] (a copy step's fixed words), wherever on the page it is now.
+     * A page that moved or loaded a little differently still gives the value beside that label, not what took its spot.
+     */
+    private fun textsNearLabel(roots: List<AccessibilityNodeInfo>, label: String): List<AccessibilityNodeInfo> {
+        val r = Rect()
+        val screen = screenRect()
+        val limit = screen.width().toLong() * screen.height() / 4
+        val labelNodes = roots.flatMap { root ->
+            collect(root) { it.isVisibleToUser && copyText(it).equals(label, ignoreCase = true) }
+        }
+        val found = LinkedHashSet<AccessibilityNodeInfo>()
+        for (labelNode in labelNodes.take(5)) {
+            var current = labelNode.parent
+            var depth = 0
+            while (current != null && depth < 6) {
+                current.getBoundsInScreen(r)
+                if (r.width().toLong() * r.height() > limit) break
+                found += collect(current, limit = 300) { it != labelNode && it.isVisibleToUser && copyText(it).isNotEmpty() }
+                current = current.parent
+                depth++
+            }
+        }
+        return found.filter { hasAnchorNear(it, label) }
+    }
+
+    /**
+     * True when [found] could be a new value of what a copy step recorded ([was]): a code for a code, a price for a
+     * price. Text that merely sits where the value used to be, like a page footer, doesn't pass.
+     */
+    private fun looksLikeCopied(found: String, was: String): Boolean {
+        val old = was.trim()
+        val new = found.trim()
+        if (old.isEmpty()) return true
+        if (new.isEmpty()) return false
+        // Only the first 200 characters of long text were kept.
+        if (old.length >= 200) return new.length >= 100
+        if (old.any(Char::isDigit) && new.none(Char::isDigit)) return false
+        val oldPlain = old.filterNot { it.isWhitespace() || it == '-' }
+        val newPlain = new.filterNot { it.isWhitespace() || it == '-' }
+        if (oldPlain.isNotEmpty() && oldPlain.all(Char::isDigit)) {
+            return newPlain.isNotEmpty() && newPlain.all(Char::isDigit) && abs(newPlain.length - oldPlain.length) <= 2
+        }
+        if (old.none(Char::isWhitespace)) {
+            return new.none(Char::isWhitespace) && new.length in (old.length / 2).coerceAtLeast(1)..(old.length * 2 + 2)
+        }
+        return new.length in (old.length / 3).coerceAtLeast(1)..(old.length * 3 + 10)
     }
 
     private fun recordPasteAt(x: Float, y: Float) {
@@ -772,7 +840,14 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private fun send(touch: SentTouch) {
         gesture(
             GestureDescription.StrokeDescription(touch.path, 0, touch.durationMs),
-            onSend = { touch.sentAt = SystemClock.uptimeMillis() },
+            onSend = {
+                touch.sentAt = SystemClock.uptimeMillis()
+                if (!touch.isTap) {
+                    // Scrolls from now until the fling ends are the person's own; see recordScroll.
+                    swipeScrollUntil = touch.sentAt + touch.durationMs + SWIPE_FLING_MS
+                    swipeScrollCap = touch.sentAt + touch.durationMs + SWIPE_FLING_CAP_MS
+                }
+            },
         ) { }
     }
 
@@ -832,6 +907,9 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private fun forwardSwipe(points: List<PointF>, durationMs: Long) {
         val screen = screenRect()
         val onScreen = points.map { p -> PointF(p.x.coerceIn(1f, screen.width() - 1f), p.y.coerceIn(1f, screen.height() - 1f)) }
+        val dx = onScreen.last().x - onScreen.first().x
+        val dy = onScreen.last().y - onScreen.first().y
+        swipeForward = if (abs(dy) >= abs(dx)) dy < 0 else dx < 0
         val path = Path()
         onScreen.forEachIndexed { i, p -> if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y) }
         passOn(path, onScreen.first(), durationMs.coerceIn(100L, 5000L), isTap = false)
@@ -1419,7 +1497,9 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             val url = targetUrl(node) ?: return@mapNotNull null
             when {
                 linkPage(url) == page -> node to 0
-                sameSiteCounts && linkHostOf(url) == host -> node to 1
+                // On a site's own pages (a webmail inbox) every menu and footer link shares its address. One further
+                // down the page is worth scrolling to only when it shows the recorded words.
+                sameSiteCounts && linkHostOf(url) == host && (onScreen(node) || showsRecordedText(node, step)) -> node to 1
                 else -> null
             }
         }
@@ -1427,12 +1507,15 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         return scored.filter { it.second == best }.map { it.first }.minByOrNull { node ->
             var score = distance(node, step.bounds)
             if (!onScreen(node)) score += 100_000
-            if (step.text.isNotEmpty() && !textMatches(node, step.text) &&
-                collect(node, limit = 100) { textMatches(it, step.text) }.isEmpty()
-            ) score += 5_000
+            if (step.text.isNotEmpty() && !showsRecordedText(node, step)) score += 5_000
             score
         }
     }
+
+    /** True when [node], or something inside it, shows the words recorded for [step]. */
+    private fun showsRecordedText(node: AccessibilityNodeInfo, step: Step): Boolean =
+        step.text.isNotEmpty() &&
+            (textMatches(node, step.text) || collect(node, limit = 100) { textMatches(it, step.text) }.isNotEmpty())
 
     /**
      * When the tapped card shows a name typed earlier in this task (like a new account made with the + button), the
@@ -1818,8 +1901,15 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         val now = SystemClock.uptimeMillis()
         if (now < ignoreScrollUntil) return
         if (now - lastWindowChangeTime < 500L) return
+        // With Tap on, every swipe passes through Replay's touch layer, so a list that moves without one moved by
+        // itself: a web page still loading the email that was tapped, a page jumping to what it opened, a banner
+        // turning. Replaying that as a scroll carries the page away from what the next step needs, like a code to copy.
+        val fromSwipe = now <= swipeScrollUntil
+        if (bar.isCapturing && !fromSwipe) return
         // Lists also move on their own when a screen opens, the keyboard appears, or a tap changes what they show.
         if (now - maxOf(lastLayoutChangeAt, lastActionAt) < LAYOUT_SETTLE_MS) return
+        // A fling keeps a list moving while its events keep coming.
+        if (fromSwipe) swipeScrollUntil = minOf(swipeScrollCap, maxOf(swipeScrollUntil, now + SCROLL_BURST_MS))
 
         val rawNode = event.source
         val scrollableNode = findScrollableAncestor(rawNode)
@@ -1834,19 +1924,24 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         if (scrollableNode == null && deltaY == 0 && deltaX == 0 && pos < 0) return
 
         val targetNode = scrollableNode ?: rawNode
+        // Tap off: there is no swipe to go by, and a web page goes on moving well after a tap while it loads.
+        if (!bar.isCapturing && targetNode != null && isWebContent(targetNode) &&
+            now - maxOf(lastLayoutChangeAt, lastActionAt) < WEB_SETTLE_MS
+        ) return
         val targetKey = "$pkg:${targetNode?.viewIdResourceName.orEmpty()}:${targetNode?.className?.toString().orEmpty()}"
         val inBurst = now - lastScrollEventTime < SCROLL_BURST_MS
         lastScrollEventTime = now
 
         var forward = true
         val delta = if (deltaY != 0) deltaY else deltaX
+        val knownPos = pos >= 0 && lastScrollTargetKey == targetKey && lastScrollPos >= 0
         when {
             delta < -1 -> forward = false
             delta > 1 -> forward = true
-            pos >= 0 && lastScrollTargetKey == targetKey && lastScrollPos >= 0 -> {
-                if (pos < lastScrollPos) forward = false
-                else if (pos == lastScrollPos && inBurst) return
-            }
+            knownPos && pos == lastScrollPos && inBurst -> return
+            // Web pages often don't say which way they moved; the swipe that moved them does.
+            fromSwipe -> forward = swipeForward
+            knownPos -> forward = pos >= lastScrollPos
         }
         lastScrollTargetKey = targetKey
         if (pos >= 0) lastScrollPos = pos
@@ -2679,6 +2774,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             if (step.type != StepType.WAIT) {
                 seekForward = skippedForward ?: true
                 seekSoon = skippedForward != null || step.created.isNotEmpty()
+                scrollSkipped = skippedForward != null
                 skippedForward = null
             }
             when (step.type) {
@@ -2780,6 +2876,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 if (step.context.isNotEmpty()) sameKind(n) && hasAnchorNear(n, step.context)
                 else !step.bounds.isEmpty && overlap(n, step.bounds) >= 0.5f
             }
+            // Whatever is found other than by its exact words must still look like what was copied (a code for a code).
+            val fits = { n: AccessibilityNodeInfo -> looksLikeCopied(copyText(n), step.input) }
 
             // 1. The same words are still there (a value that didn't change this time).
             if (step.input.isNotEmpty()) {
@@ -2793,21 +2891,25 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             }
             // 2. The element's ID, next to the same fixed label when several share it.
             if (step.viewId.isNotEmpty()) {
-                val byId = roots.flatMap { it.findAccessibilityNodeInfosByViewId(step.viewId) }.filter(usable)
+                val byId = roots.flatMap { it.findAccessibilityNodeInfosByViewId(step.viewId) }.filter { usable(it) && fits(it) }
                 nearest(byId.filter(anchored))?.let { return it }
             }
             // 3. Its place in the screen's layout, still the same kind of element next to the same label.
             if (step.nodePath.isNotEmpty()) {
                 roots.firstNotNullOfOrNull { root ->
-                    nodeAtPath(root, step.nodePath)?.takeIf { usable(it) && sameSpot(it) }
+                    nodeAtPath(root, step.nodePath)?.takeIf { usable(it) && sameSpot(it) && fits(it) }
                 }?.let { return it }
             }
-            // 4. The words at the recorded spot, under the same conditions.
+            // 4. Next to the same fixed label, wherever the page put it this time.
+            if (step.context.isNotEmpty()) {
+                nearest(textsNearLabel(roots, step.context).filter { usable(it) && sameKind(it) && fits(it) })?.let { return it }
+            }
+            // 5. The words at the recorded spot, under the same conditions.
             if (step.bounds.isEmpty) return null
             val x = step.bounds.centerX()
             val y = step.bounds.centerY()
             return roots.firstNotNullOfOrNull { root -> smallestTextNode(root) { it.contains(x, y) } }
-                ?.takeIf(sameSpot)
+                ?.takeIf { sameSpot(it) && fits(it) }
         }
 
         private fun paste(step: Step, deadline: Long) {
@@ -3127,7 +3229,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 }
                 step.hasIdentity && waiting && !search && shouldSeek(step) -> seek(step, deadline)
                 // If the previous step scrolled a list and the labeled item is still off-screen, scroll a bit further.
-                prevStep?.type == StepType.SCROLL && (step.text.isNotEmpty() || step.desc.isNotEmpty()) &&
+                !scrollSkipped && prevStep?.type == StepType.SCROLL && (step.text.isNotEmpty() || step.desc.isNotEmpty()) &&
                     autoScrolls < 3 && now() > deadline - FIND_TIMEOUT_MS + 1800 -> {
                     val scrollable = findScrollable(prevStep)
                     val scrolled = scrollable?.performAction(
@@ -3204,6 +3306,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         /** Set when the recorded swipes before this tap were skipped, so the item is searched for right away. */
         private var seekSoon = false
         private var skippedForward: Boolean? = null
+        /** True for a tap whose recorded scrolls before it were skipped: seeking finds its item, not more scrolling. */
+        private var scrollSkipped = false
         private var jumped = false
 
         /** True when a recorded scroll only led to the next tap's item, which replay can find by itself. */
@@ -3258,6 +3362,12 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             // element only when the recording scrolled to reach it.
             if (list == null || (isWebContent(list) && !seekSoon && !scrolledToReach())) {
                 seekDone = true
+                later(pollMs()) { click(step, deadline, wentHome = true) }
+                return
+            }
+            // A web page takes a while to show what it loads (a new email in an inbox), so it isn't scrolled to look
+            // for the element before then, even when the recorded scroll before this tap was skipped.
+            if (isWebContent(list) && now() - stepStartedAt < paced(SEEK_AFTER_MS, 600L)) {
                 later(pollMs()) { click(step, deadline, wentHome = true) }
                 return
             }
@@ -3703,6 +3813,22 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
 
         private fun scroll(step: Step, deadline: Long) {
+            // A scroll that only leads to text being copied. Tasks recorded before Replay 1.18 can hold scrolls the page
+            // made by itself while the email loaded; replaying one carries the text away and leaves other words in its
+            // spot. The copy reads the text wherever it sits, so when the text is already showing, the scroll is skipped.
+            copyAfter(step)?.let { copy ->
+                val source = findCopySource(copy)
+                if (source != null && onScreen(source)) {
+                    advance(true)
+                    return
+                }
+                // The page may still be loading it. Text found further down the page really needs the scroll.
+                val waitFor = if (isWebScroll(step)) paced(COPY_READY_WEB_MS, 1500L) else paced(COPY_READY_MS, 400L)
+                if (source == null && now() < deadline - FIND_TIMEOUT_MS + waitFor) {
+                    later(pollMs()) { scroll(step, deadline) }
+                    return
+                }
+            }
             val node = findScrollable(step)
             // Give the list a moment to appear, but not the full timeout: a list that never shows up usually means
             // a different screen is open.
@@ -3716,6 +3842,16 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 else -> swipeTimes(step, step.count)
             }
         }
+
+        /** The copy step a scroll leads to, when only scrolls and pauses come between them in the same app. */
+        private fun copyAfter(scroll: Step): Step? =
+            macro.steps.drop(index + 1)
+                .firstOrNull { it.type != StepType.SCROLL && it.type != StepType.WAIT }
+                ?.takeIf { it.type == StepType.COPY && (scroll.pkg.isEmpty() || it.pkg == scroll.pkg) }
+
+        private fun isWebScroll(step: Step): Boolean =
+            step.pkg in browserPkgs || step.className == "android.webkit.WebView" ||
+                findScrollable(step)?.let(::isWebContent) == true
 
         private fun scrollNode(node: AccessibilityNodeInfo, step: Step, remaining: Int) {
             if (remaining <= 0) {
