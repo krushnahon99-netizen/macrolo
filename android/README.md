@@ -10,24 +10,15 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 
 ## Record a task
 
-1. Tap **Record new task** (starts from the Home screen, or stays on your current screen automatically if a pop-up window is already open or Replay itself is in a pop-up window) — or tap **Record on current screen (keep pop-ups)** to start right on top of your already-open main screen and pop-up window.
-2. Do the task normally: open apps, tap, type, scroll, and manage pop-up windows and the main screen together. The step count on the bar goes up with each step.
+1. Tap **Record new task**. Your phone goes to the Home screen and a red floating bar appears.
+2. Do the task normally: open apps, tap, type, and scroll. The step count on the bar goes up with each tap.
 3. Use the floating bar for things Android can't detect on its own:
    - **Back**: use this instead of the back swipe gesture.
    - **Enter**: the keyboard's search/send/go key (Android 11+).
    - **Wait**: adds a 2 second pause. Tap it more than once for a longer pause.
-   - **Tap** (on by default, shown in blue): every tap, long-press, and pop-up window move/resize drag is caught where you touch it, recording **both** the UI element underneath and the exact `(x, y)` spot inside its window (pop-up or main screen), flashes a red ring to confirm, and passes the touch on. Moving or scaling a pop-up window bigger or smaller is recorded as a drag step and replayed accurately on Realme UI (Flexible Windows), Motorola (Freeform), and Samsung One UI (Pop-up view). Even if you turn **Tap** off temporarily to live-drag a pop-up smoothly under your finger, Replay still detects and records the resulting pop-up move or resize automatically.
-   - **More**: opens **Copy**, **Paste**, **Recents** (helpful for opening an app in Pop-up view / Floating window), and **Home**.
+   - **Tap** (on by default, shown in blue): every tap or long-press is caught where you touch it, recording **both** the UI element underneath and the exact `(x, y)` spot and press duration, flashes a red ring to confirm, and passes the touch on to the app. This records taps Android never reports, like Google search suggestions and search results. Swipes and scrolls are passed on too, a moment after you lift your finger. Each tap is recorded once: if the touch Replay passes on lands back on its own layer instead of the app, Replay sends it again rather than counting it as another tap. It is turned on again at the start of every recording. Turn it off only if an app needs drag, pinch, or drawing gestures. If an app then reports a tap without saying what was pressed, Replay turns **Tap** back on and tells you to do that tap again.
    - **Stop**: saves the task.
 4. Give the task a name.
-
-## Pop-up windows, main screen & scaling (Realme, Motorola, Samsung)
-
-- **Works across OEM pop-up window modes:** supports Realme UI / ColorOS Flexible Windows (including scaled floating windows), Motorola Freeform / Sidebar windows, and Samsung One UI Pop-up view. Replay itself is also fully resizeable so you can run Replay in a pop-up window too.
-- **Pop-up + main screen together:** while recording and playing, you can freely switch between tapping, typing, copying, and scrolling inside a pop-up window and on the main screen behind it. Replay tracks each step's window (`[pop-up]` in the step editor) and avoids accidentally relaunching or resetting already-open windows.
-- **Scaling big or small & moving pop-ups:** dragging a pop-up window's top handle or resize corners to move it or scale it bigger/smaller is recorded (e.g., **Move pop-up**, **Resize pop-up (bigger)**, **Resize pop-up (smaller)**, **Maximize pop-up**, **Minimize pop-up**). During playback, Replay anchors the grab point to the pop-up's live handle/corner, replays the smooth drag, and maps every subsequent tap, scroll, and swipe inside the pop-up proportionally to its current size and position — including correcting OEM virtual-coordinate scaling quirks on ColorOS/Realme UI and One UI.
-- **Pop-up window buttons & sidebars:** taps on pop-up controls (top pill handle, Maximize, Minimize, Close) as well as Smart Sidebar, Edge Panel, Moto Sidebar, and Recents are recorded and replayed.
-- **Start mode (`⋮ > Start`):** choose **Auto** (goes Home for classic tasks, keeps open windows for pop-up tasks), **Keep open windows** (never presses Home between rounds so your pop-up + main screen stay open), or **Home screen**.
 
 ## Run a task
 

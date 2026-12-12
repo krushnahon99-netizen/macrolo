@@ -1,6 +1,5 @@
 package com.stepreplay.app
 
-import android.content.res.Configuration
 import android.os.Bundle
 import android.text.InputType
 import android.view.View
@@ -67,10 +66,6 @@ class EditorActivity : AppCompatActivity() {
         if (!load(intent.getStringExtra(EXTRA_MACRO_ID))) finish()
     }
 
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-    }
-
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -108,14 +103,13 @@ class EditorActivity : AppCompatActivity() {
     }
 
     private fun save() {
-        // Keep run settings changed elsewhere (speed from the floating bar, repeat, name, start mode) while this was open.
+        // Keep run settings changed elsewhere (speed from the floating bar, repeat, name) while this was open.
         val stored = MacroStore.get(this, macroId)
         val toSave = task.copy(
             steps = task.steps.toMutableList(),
             name = stored?.name ?: task.name,
             repeat = stored?.repeat ?: task.repeat,
             speed = stored?.speed ?: task.speed,
-            startMode = stored?.startMode ?: task.startMode,
         )
         MacroStore.upsert(this, toSave)
         dirty = false
@@ -263,10 +257,8 @@ class EditorActivity : AppCompatActivity() {
                 return
             }
         }
-        val stayOnScreen = !service!!.willGoHomeOnStart(task)
         val where = when (at) {
-            0 -> if (stayOnScreen) "at the start, keeping your current screen and pop-up windows."
-            else "at the start. Recording begins on the Home screen."
+            0 -> "at the start. Recording begins on the Home screen."
             task.steps.size -> "at the end. All ${task.steps.size} steps play first, then recording begins."
             else -> "after step $at. Steps 1 to $at play first, then recording begins."
         }
@@ -279,7 +271,6 @@ class EditorActivity : AppCompatActivity() {
             .setPositiveButton("Start") { _, _ ->
                 if (dirty) save()
                 val stored = MacroStore.get(this, macroId)?.forEditing() ?: return@setPositiveButton
-                if (stayOnScreen) moveTaskToBack(true)
                 MacroService.instance?.recordInto(stored, at)
             }
             .setNegativeButton("Cancel", null)
