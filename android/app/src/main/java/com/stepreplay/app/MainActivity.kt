@@ -1,6 +1,7 @@
 package com.stepreplay.app
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -31,11 +32,16 @@ class MainActivity : AppCompatActivity() {
         private val REPEAT_CHOICES = intArrayOf(1, 2, 3, 5, 10, 25, 50, 100)
     }
 
+    private lateinit var rootContainer: View
+    private lateinit var titleText: TextView
+    private lateinit var tagline: TextView
     private lateinit var statusCard: View
     private lateinit var recordButton: MaterialButton
+    private lateinit var recordCurrentButton: MaterialButton
     private lateinit var tips: TextView
     private lateinit var emptyText: TextView
     private lateinit var adapter: MacroAdapter
+    private var compactWindow = false
 
     private val serviceListener: () -> Unit = { runOnUiThread { refresh() } }
 
@@ -51,8 +57,12 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        rootContainer = findViewById(R.id.rootContainer)
+        titleText = findViewById(R.id.titleText)
+        tagline = findViewById(R.id.tagline)
         statusCard = findViewById(R.id.statusCard)
         recordButton = findViewById(R.id.recordButton)
+        recordCurrentButton = findViewById(R.id.recordCurrentButton)
         tips = findViewById(R.id.tips)
         emptyText = findViewById(R.id.emptyText)
         val versionName = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
@@ -68,9 +78,44 @@ class MainActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.backupButton).setOnClickListener { showBackupMenu(it) }
         recordButton.setOnClickListener {
             val service = MacroService.instance
-            if (service == null) openAccessibilitySettings() else service.startRecording()
+            if (service == null) {
+                openAccessibilitySettings()
+            } else {
+                val stay = isInMultiWindowMode || service.hasOpenPopupWindow()
+                if (stay) moveTaskToBack(true)
+                service.startRecording(stayOnScreen = stay)
+            }
         }
+        recordCurrentButton.setOnClickListener {
+            val service = MacroService.instance
+            if (service == null) {
+                openAccessibilitySettings()
+            } else {
+                moveTaskToBack(true)
+                service.startRecording(stayOnScreen = true)
+            }
+        }
+        applyWindowLayout(resources.configuration)
         handleIntent(intent)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyWindowLayout(newConfig)
+        refresh()
+    }
+
+    /** Compacts the header when Replay itself is open in a small pop-up window so the task list stays usable. */
+    private fun applyWindowLayout(config: Configuration) {
+        compactWindow = isInMultiWindowMode || config.screenHeightDp < 520 || config.screenWidthDp < 320
+        val density = resources.displayMetrics.density
+        val pad = ((if (compactWindow) 12 else 20) * density).toInt()
+        rootContainer.setPadding(pad, pad, pad, 0)
+        titleText.textSize = if (compactWindow) 22f else 30f
+        tagline.visibility = if (compactWindow) View.GONE else View.VISIBLE
+        recordButton.layoutParams = recordButton.layoutParams.apply {
+            height = ((if (compactWindow) 48 else 64) * density).toInt()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -93,8 +138,9 @@ class MainActivity : AppCompatActivity() {
     private fun refresh() {
         val enabled = MacroService.instance != null
         statusCard.visibility = if (enabled) View.GONE else View.VISIBLE
-        tips.visibility = if (enabled) View.VISIBLE else View.GONE
+        tips.visibility = if (enabled && !compactWindow) View.VISIBLE else View.GONE
         recordButton.alpha = if (enabled) 1f else 0.5f
+        recordCurrentButton.alpha = if (enabled) 1f else 0.5f
         val macros = MacroStore.load(this)
         adapter.submit(macros)
         emptyText.visibility = if (macros.isEmpty()) View.VISIBLE else View.GONE
@@ -118,7 +164,10 @@ class MainActivity : AppCompatActivity() {
             service == null -> openAccessibilitySettings()
             macro.steps.isEmpty() -> toast("This task has no steps")
             service.mode != MacroService.Mode.IDLE -> toast("Another task is running")
-            else -> service.play(macro)
+            else -> {
+                if (!service.willGoHomeOnStart(macro)) moveTaskToBack(true)
+                service.play(macro)
+            }
         }
     }
 
@@ -171,14 +220,16 @@ class MainActivity : AppCompatActivity() {
             menu.add(0, 2, 1, "Edit recording")
             menu.add(0, 3, 2, "Repeat: ${macro.repeat}x")
             menu.add(0, 6, 3, "Speed: ${Speed.label(macro.speed)}")
-            menu.add(0, 4, 4, "Add to Home screen")
-            menu.add(0, 5, 5, "Delete")
+            menu.add(0, 7, 4, "Start: ${StartMode.label(macro.startMode)}")
+            menu.add(0, 4, 5, "Add to Home screen")
+            menu.add(0, 5, 6, "Delete")
             setOnMenuItemClickListener { item ->
                 when (item.itemId) {
                     1 -> promptRename(macro, isNew = false)
                     2 -> showSteps(macro)
                     3 -> chooseRepeat(macro)
                     6 -> chooseSpeed(macro)
+                    7 -> chooseStartMode(macro)
                     4 -> pinShortcut(macro)
                     5 -> confirmDelete(macro)
                 }
@@ -245,6 +296,26 @@ class MainActivity : AppCompatActivity() {
             .setTitle("How fast should the steps run?")
             .setSingleChoiceItems(labels, selected) { dialog, which ->
                 macro.speed = Speed.CHOICES[which]
+                MacroStore.upsert(this, macro)
+                refresh()
+                dialog.dismiss()
+            }
+            .show()
+    }
+
+    private fun chooseStartMode(macro: Macro) {
+        val labels = StartMode.CHOICES.map { mode ->
+            when (mode) {
+                StartMode.CURRENT -> "Keep open windows (pop-up & main screen)"
+                StartMode.HOME -> "Always start from Home screen"
+                else -> "Auto (recommended)"
+            }
+        }.toTypedArray()
+        val selected = StartMode.CHOICES.indexOf(macro.startMode).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Where should each run begin?")
+            .setSingleChoiceItems(labels, selected) { dialog, which ->
+                macro.startMode = StartMode.CHOICES[which]
                 MacroStore.upsert(this, macro)
                 refresh()
                 dialog.dismiss()

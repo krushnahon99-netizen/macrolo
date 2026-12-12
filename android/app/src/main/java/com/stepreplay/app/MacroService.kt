@@ -2,10 +2,12 @@ package com.stepreplay.app
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.ActivityOptions
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.Rect
@@ -16,6 +18,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Display
 import android.view.KeyEvent
 import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityEvent
@@ -116,6 +119,29 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private val URL_BAR_IDS = listOf("url_bar", "location_bar_edit_text", "mozac_browser_toolbar_url_view", "url_field")
         private val HOST_PATTERN = Regex("^[\\w-]+(\\.[\\w-]+)+(:\\d+)?([/?#].*)?$")
         private const val SYSTEM_UI = "com.android.systemui"
+        /** System/OEM packages that render pop-up window controls, edge panels, smart sidebars, and freeform chrome. */
+        private val OEM_CHROME_PKGS = setOf(
+            SYSTEM_UI,
+            "com.samsung.android.app.cocktailbarservice",
+            "com.samsung.android.multiwindow",
+            "com.oplus.smartsidebar",
+            "com.coloros.smartsidebar",
+            "com.oplus.exsystemservice",
+            "com.coloros.floatassistant",
+            "com.oplus.floatassistant",
+            "com.motorola.freeform",
+            "com.motorola.sidebar",
+            "com.motorola.edgeassistant",
+        )
+        /** Android WindowConfiguration.WINDOWING_MODE_FREEFORM, used via safe reflection when launching pop-up apps. */
+        private const val WINDOWING_MODE_FREEFORM = 5
+        /** Wait after a window move/resize drag so the OEM animation settles before checking bounds or running the next step. */
+        private const val DRAG_SETTLE_MS = 500L
+        /** Debounce for passive pop-up move/resize detection when Tap capture is turned off. */
+        private const val PASSIVE_RESIZE_SETTLE_MS = 650L
+        private const val MIN_WINDOW_CHANGE_DP = 16
+        private const val EDGE_GRAB_DP = 44
+        private const val MAX_PATH_POINTS = 16
         /** Android 13+ shows what was just copied in a small preview, cut to this many characters. */
         private const val CLIP_PREVIEW_MAX = 500
         /** How long after Clip > Paste or a menu's Paste button the box's change counts as that paste. */
@@ -170,11 +196,67 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private class TextEdit(val from: Int, val removed: Int, val added: String)
 
     /** A touch caught while recording and sent on to the app, kept briefly in case it lands back on the touch layer. */
-    private class SentTouch(val path: Path, val start: PointF, val durationMs: Long, val isTap: Boolean, val long: Boolean) {
+    private class SentTouch(
+        val path: Path,
+        val start: PointF,
+        val durationMs: Long,
+        val isTap: Boolean,
+        val long: Boolean,
+        val displayId: Int = Display.DEFAULT_DISPLAY,
+    ) {
         var sentAt = 0L
         var resends = 0
     }
     private val sentTouches = mutableListOf<SentTouch>()
+
+    /** Snapshot of a visible application window (main screen or pop-up), used to detect moves, resizes and focus shifts. */
+    private data class WindowSnapshot(
+        val id: Int,
+        val pkg: String,
+        val bounds: Rect,
+        val isPopup: Boolean,
+        val displayId: Int,
+    )
+
+    /**
+     * Corrects an OEM accessibility bug (ColorOS / Realme UI Flexible Windows and some One UI / freeform builds) where
+     * node.getBoundsInScreen returns virtual unscaled or window-local coordinates instead of real screen pixels.
+     */
+    private class WindowTransform(
+        val srcLeft: Int,
+        val srcTop: Int,
+        val dstLeft: Int,
+        val dstTop: Int,
+        val scaleX: Float,
+        val scaleY: Float,
+        val isIdentity: Boolean,
+    ) {
+        fun map(rect: Rect): Rect {
+            if (isIdentity || rect.isEmpty) return Rect(rect)
+            return Rect(
+                (dstLeft + (rect.left - srcLeft) * scaleX).toInt(),
+                (dstTop + (rect.top - srcTop) * scaleY).toInt(),
+                (dstLeft + (rect.right - srcLeft) * scaleX).toInt(),
+                (dstTop + (rect.bottom - srcTop) * scaleY).toInt(),
+            )
+        }
+
+        companion object {
+            val IDENTITY = WindowTransform(0, 0, 0, 0, 1f, 1f, true)
+        }
+    }
+
+    /** True when the current recording started without going Home (preserving open pop-up + main screen windows). */
+    private var recordingStayOnScreen = false
+    /** Packages of currently visible app windows, so switching focus between pop-up and main screen never fakes a launch. */
+    private val visibleAppPkgs = mutableSetOf<String>()
+    /** Last settled bounds of visible app windows while recording. */
+    private val settledAppWindows = mutableMapOf<Int, WindowSnapshot>()
+    /** Starting bounds of a pop-up window being moved/resized live while Tap capture is off. */
+    private val passiveResizeOrigin = mutableMapOf<Int, WindowSnapshot>()
+    private var pendingDragCheckUntil = 0L
+    private var lastDragRecordedAt = 0L
+    private val passiveResizeCommit = Runnable { commitPassiveResizes() }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -182,6 +264,12 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         bar = FloatingBar(this)
         refreshPackageSets()
         notifyListeners()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::bar.isInitialized) bar.clampToScreen()
+        if (mode == Mode.RECORDING) onWindowsChanged()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -207,11 +295,311 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             .toSet()
         val keyboards = getSystemService(InputMethodManager::class.java)
             ?.inputMethodList?.map { it.packageName }.orEmpty()
-        ignoredPkgs = keyboards.toSet() + "com.android.systemui" + packageName
+        ignoredPkgs = keyboards.toSet() + OEM_CHROME_PKGS + packageName
         val browse = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).addCategory(Intent.CATEGORY_BROWSABLE)
         browserPkgs = packageManager.queryIntentActivities(browse, PackageManager.MATCH_ALL)
             .map { it.activityInfo.packageName }
             .toSet()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    /** Interactive windows across all displays on Android 11+, falling back to the default display on older Android. */
+    private fun allWindows(): List<AccessibilityWindowInfo> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val byDisplay = runCatching { windowsOnAllDisplays }.getOrNull()
+            if (byDisplay != null && byDisplay.size() > 0) {
+                val out = ArrayList<AccessibilityWindowInfo>()
+                for (i in 0 until byDisplay.size()) {
+                    byDisplay.valueAt(i)?.let(out::addAll)
+                }
+                if (out.isNotEmpty()) return out
+            }
+        }
+        return windows
+    }
+
+    private fun windowDisplayId(window: AccessibilityWindowInfo?): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) window?.displayId ?: Display.DEFAULT_DISPLAY
+        else Display.DEFAULT_DISPLAY
+
+    private fun isFullScreenRect(r: Rect, screen: Rect): Boolean =
+        r.width() >= screen.width() * 0.94f && r.height() >= screen.height() * 0.80f
+
+    /**
+     * True for a floating / pop-up / freeform / split app window (Samsung Pop-up view, Realme Flexible Window,
+     * Motorola Freeform), while leaving out in-app AlertDialogs drawn over a full-screen window of the same app.
+     */
+    private fun isPopupWindow(
+        window: AccessibilityWindowInfo,
+        all: List<AccessibilityWindowInfo> = allWindows(),
+    ): Boolean {
+        if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) return false
+        val pkg = window.root?.packageName?.toString().orEmpty()
+        if (pkg.isEmpty() || pkg == packageName || pkg in ignoredPkgs || pkg in launcherPkgs) return false
+        val r = Rect().also(window::getBoundsInScreen)
+        val screen = screenRect()
+        if (r.width() < dp(60) || r.height() < dp(60)) return false
+        if (isFullScreenRect(r, screen)) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && window.isInPictureInPictureMode) return true
+        if (window.parent != null) return false
+        val hasFullScreenSamePkg = all.any { other ->
+            other.id != window.id &&
+                other.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                other.root?.packageName?.toString() == pkg &&
+                isFullScreenRect(Rect().also(other::getBoundsInScreen), screen)
+        }
+        return !hasFullScreenSamePkg
+    }
+
+    /** True when another app is currently open in a floating/pop-up window on screen. */
+    fun hasOpenPopupWindow(): Boolean {
+        val all = allWindows()
+        return all.any { isPopupWindow(it, all) }
+    }
+
+    /** Whether [macro] starts each round from the Home screen instead of keeping open windows & pop-ups in place. */
+    fun willGoHomeOnStart(macro: Macro): Boolean = when (macro.startMode) {
+        StartMode.HOME -> true
+        StartMode.CURRENT -> false
+        else -> {
+            val first = macro.steps.firstOrNull { it.type != StepType.WAIT }
+            when {
+                first == null -> false
+                first.inPopup || first.type == StepType.DRAG -> false
+                first.type == StepType.LAUNCH_APP && first.fresh -> true
+                first.pkg in launcherPkgs -> true
+                macro.steps.none { it.inPopup || it.type == StepType.DRAG } -> true
+                else -> false
+            }
+        }
+    }
+
+    private fun snapshotAppWindows(): List<WindowSnapshot> {
+        val all = allWindows()
+        return all
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { it.layer }
+            .mapNotNull { w ->
+                val pkg = w.root?.packageName?.toString().orEmpty()
+                if (pkg.isEmpty() || pkg == packageName || pkg in ignoredPkgs || pkg in launcherPkgs) return@mapNotNull null
+                val r = Rect().also(w::getBoundsInScreen)
+                if (r.isEmpty) return@mapNotNull null
+                WindowSnapshot(w.id, pkg, r, isPopupWindow(w, all), windowDisplayId(w))
+            }
+    }
+
+    /** The topmost pop-up window containing or bordering (x, y), including its top drag handle and resize corners. */
+    private fun popupWindowNear(x: Int, y: Int, marginPx: Int = dp(EDGE_GRAB_DP)): WindowSnapshot? {
+        val extraTop = dp(24)
+        return snapshotAppWindows()
+            .filter { it.isPopup }
+            .firstOrNull { snap ->
+                x in (snap.bounds.left - marginPx)..(snap.bounds.right + marginPx) &&
+                    y in (snap.bounds.top - marginPx - extraTop)..(snap.bounds.bottom + marginPx)
+            }
+    }
+
+    private fun liveWindowFor(pkg: String, preferPopup: Boolean?): AccessibilityWindowInfo? {
+        if (pkg.isEmpty()) return null
+        val all = allWindows()
+        val matching = all
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.root?.packageName?.toString() == pkg }
+            .sortedByDescending { it.layer }
+        if (matching.isEmpty()) return null
+        if (preferPopup != null) {
+            matching.firstOrNull { isPopupWindow(it, all) == preferPopup }?.let { return it }
+        }
+        return matching.first()
+    }
+
+    private fun transformFor(window: AccessibilityWindowInfo?): WindowTransform {
+        if (window == null || window.type != AccessibilityWindowInfo.TYPE_APPLICATION) return WindowTransform.IDENTITY
+        val winRect = Rect().also(window::getBoundsInScreen)
+        if (winRect.isEmpty) return WindowTransform.IDENTITY
+        val screen = screenRect()
+        if (isFullScreenRect(winRect, screen)) return WindowTransform.IDENTITY
+        val root = runCatching { window.root }.getOrNull() ?: return WindowTransform.IDENTITY
+        val rootRect = Rect().also(root::getBoundsInScreen)
+        if (rootRect.isEmpty || rootRect.width() <= 0 || rootRect.height() <= 0) return WindowTransform.IDENTITY
+        val inside = rootRect.left >= winRect.left - 16 && rootRect.top >= winRect.top - 16 &&
+            rootRect.right <= winRect.right + 16 && rootRect.bottom <= winRect.bottom + 16
+        if (inside) return WindowTransform.IDENTITY
+        val nearOrigin = abs(rootRect.left) <= 24 && abs(rootRect.top) <= 120
+        if (nearOrigin && abs(rootRect.width() - winRect.width()) <= 24 && abs(rootRect.height() - winRect.height()) <= 100) {
+            val dstTop = winRect.bottom - rootRect.height()
+            return WindowTransform(rootRect.left, rootRect.top, winRect.left, dstTop, 1f, 1f, false)
+        }
+        val sx = winRect.width().toFloat() / rootRect.width().toFloat()
+        val sy = winRect.height().toFloat() / rootRect.height().toFloat()
+        if (sx in 0.15f..3.0f && sy in 0.15f..3.0f) {
+            return WindowTransform(rootRect.left, rootRect.top, winRect.left, winRect.top, sx, sy, false)
+        }
+        return WindowTransform.IDENTITY
+    }
+
+    /** True screen-pixel bounds of [node], correcting OEM unscaled/untranslated pop-up window coordinates. */
+    private fun nodeBounds(node: AccessibilityNodeInfo, transform: WindowTransform? = null): Rect {
+        val raw = Rect().also(node::getBoundsInScreen)
+        val tf = transform ?: transformFor(runCatching { node.window }.getOrNull())
+        return tf.map(raw)
+    }
+
+    /** The bounds of [node]'s own window (so pop-up checks measure against the pop-up, not the full phone screen). */
+    private fun windowAreaRect(node: AccessibilityNodeInfo): Rect {
+        val win = runCatching { node.window }.getOrNull()
+        val r = if (win != null) Rect().also(win::getBoundsInScreen) else Rect()
+        return if (!r.isEmpty) r else screenRect()
+    }
+
+    private fun statusBarInset(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val top = runCatching {
+                getSystemService(WindowManager::class.java)?.currentWindowMetrics?.windowInsets
+                    ?.getInsets(WindowInsets.Type.statusBars())?.top
+            }.getOrNull() ?: 0
+            if (top > 0) return top
+        }
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (id != 0) runCatching { resources.getDimensionPixelSize(id) }.getOrDefault(dp(28)) else dp(28)
+    }
+
+    private fun scalePointToScreen(rawX: Float, rawY: Float, fromW: Int, fromH: Int): PointF {
+        val screen = screenRect()
+        val rescale = fromW > 0 && fromW != screen.width()
+        val x = if (rescale) rawX * screen.width() / fromW.toFloat() else rawX
+        val y = if (rescale && fromH > 0) rawY * screen.height() / fromH.toFloat() else rawY
+        return clampToScreen(PointF(x, y), screen)
+    }
+
+    private fun scaleRectToScreen(rect: Rect, fromW: Int, fromH: Int): Rect {
+        if (rect.isEmpty) return Rect()
+        val screen = screenRect()
+        val rescale = fromW > 0 && fromW != screen.width()
+        if (!rescale) return Rect(rect)
+        val sx = screen.width() / fromW.toFloat()
+        val sy = if (fromH > 0) screen.height() / fromH.toFloat() else sx
+        return Rect(
+            (rect.left * sx).toInt(),
+            (rect.top * sy).toInt(),
+            (rect.right * sx).toInt(),
+            (rect.bottom * sy).toInt(),
+        )
+    }
+
+    private fun clampToScreen(p: PointF, screen: Rect): PointF = PointF(
+        p.x.coerceIn(1f, (screen.width() - 1f).coerceAtLeast(1f)),
+        p.y.coerceIn(1f, (screen.height() - 1f).coerceAtLeast(1f)),
+    )
+
+    /**
+     * Maps a recorded point from [fromWin] onto the live window [toWin]. With [edgeAnchored], points near a window's
+     * edges or corners (drag handles, resize corners, caption buttons) stay anchored at the same pixel offset from that
+     * edge even when the pop-up has been scaled much larger or smaller.
+     */
+    private fun mapPointBetweenWindows(
+        x: Float,
+        y: Float,
+        fromWin: Rect,
+        toWin: Rect,
+        edgeAnchored: Boolean,
+    ): PointF {
+        if (fromWin.isEmpty || toWin.isEmpty || fromWin == toWin) return PointF(x, y)
+        val outside = x < fromWin.left || x > fromWin.right || y < fromWin.top || y > fromWin.bottom
+        if (edgeAnchored || outside) {
+            val margin = dp(32).toFloat()
+            val outX = when {
+                x <= fromWin.left + margin -> toWin.left + (x - fromWin.left)
+                x >= fromWin.right - margin -> toWin.right + (x - fromWin.right)
+                else -> toWin.left + toWin.width() * ((x - fromWin.left) / fromWin.width().toFloat())
+            }
+            val outY = when {
+                y <= fromWin.top + margin -> toWin.top + (y - fromWin.top)
+                y >= fromWin.bottom - margin -> toWin.bottom + (y - fromWin.bottom)
+                else -> toWin.top + toWin.height() * ((y - fromWin.top) / fromWin.height().toFloat())
+            }
+            return PointF(outX, outY)
+        }
+        val relX = ((x - fromWin.left) / fromWin.width().toFloat()).coerceIn(0f, 1f)
+        val relY = ((y - fromWin.top) / fromWin.height().toFloat()).coerceIn(0f, 1f)
+        return PointF(toWin.left + toWin.width() * relX, toWin.top + toWin.height() * relY)
+    }
+
+    private fun mapRectBetweenWindows(rect: Rect, fromWin: Rect, toWin: Rect): Rect {
+        if (rect.isEmpty || fromWin.isEmpty || toWin.isEmpty || fromWin == toWin) return Rect(rect)
+        val sx = toWin.width().toFloat() / fromWin.width().toFloat()
+        val sy = toWin.height().toFloat() / fromWin.height().toFloat()
+        return Rect(
+            (toWin.left + (rect.left - fromWin.left) * sx).toInt(),
+            (toWin.top + (rect.top - fromWin.top) * sy).toInt(),
+            (toWin.left + (rect.right - fromWin.left) * sx).toInt(),
+            (toWin.top + (rect.bottom - fromWin.top) * sy).toInt(),
+        )
+    }
+
+    /** Where [step]'s recorded bounds sit on screen right now, adjusted for any pop-up window move or scaling. */
+    private fun expectedBounds(step: Step): Rect {
+        if (step.bounds.isEmpty) return Rect()
+        val targetPkg = step.winPkg.ifEmpty { step.pkg }
+        if (!step.winBounds.isEmpty && targetPkg.isNotEmpty()) {
+            val curWin = liveWindowFor(targetPkg, step.windowPreference)
+            if (curWin != null) {
+                val curRect = Rect().also(curWin::getBoundsInScreen)
+                if (!curRect.isEmpty) return mapRectBetweenWindows(step.bounds, step.winBounds, curRect)
+            }
+        }
+        return scaleRectToScreen(step.bounds, step.screenW, step.screenH)
+    }
+
+    private fun encodePath(points: List<PointF>): String {
+        if (points.size <= 2) return ""
+        val sampled = if (points.size <= MAX_PATH_POINTS) {
+            points
+        } else {
+            val lastIdx = points.lastIndex
+            (0 until MAX_PATH_POINTS).map { i ->
+                points[(i * lastIdx) / (MAX_PATH_POINTS - 1)]
+            }
+        }
+        return sampled.joinToString(";") { "${it.x.toInt()},${it.y.toInt()}" }
+    }
+
+    private fun decodePath(encoded: String): List<PointF> {
+        if (encoded.isBlank()) return emptyList()
+        return encoded.split(';').mapNotNull { token ->
+            val parts = token.split(',')
+            if (parts.size != 2) null
+            else {
+                val x = parts[0].toFloatOrNull()
+                val y = parts[1].toFloatOrNull()
+                if (x != null && y != null) PointF(x, y) else null
+            }
+        }
+    }
+
+    /** Launch options requesting freeform / pop-up bounds when a task opens an app directly as a pop-up window. */
+    private fun popupLaunchOptions(step: Step): Bundle? {
+        if (!step.inPopup) return null
+        val screen = screenRect()
+        val launchRect = if (!step.winBounds.isEmpty) {
+            scaleRectToScreen(step.winBounds, step.screenW, step.screenH)
+        } else {
+            val w = (screen.width() * 0.72f).toInt()
+            val h = (screen.height() * 0.56f).toInt()
+            val l = (screen.width() - w) / 2
+            val t = (screen.height() - h) / 3
+            Rect(l, t, l + w, t + h)
+        }
+        return runCatching {
+            val options = ActivityOptions.makeBasic()
+            options.setLaunchBounds(launchRect)
+            runCatching {
+                ActivityOptions::class.java
+                    .getMethod("setLaunchWindowingMode", Int::class.javaPrimitiveType)
+                    .invoke(options, WINDOWING_MODE_FREEFORM)
+            }
+            options.toBundle()
+        }.getOrNull()
     }
 
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
@@ -235,7 +623,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         if (mode != Mode.IDLE) return
         val point = at.coerceIn(0, macro.steps.size)
         if (point == 0) {
-            startRecording(Insertion(macro.id, 0))
+            startRecording(Insertion(macro.id, 0), stayOnScreen = !willGoHomeOnStart(macro))
             return
         }
         pendingInsertion = Insertion(macro.id, point)
@@ -243,17 +631,27 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         play(macro.copy(steps = macro.steps.take(point).toMutableList(), repeat = 1))
     }
 
-    fun startRecording() = startRecording(null)
+    fun startRecording(stayOnScreen: Boolean = false) = startRecording(null, stayOnScreen = stayOnScreen)
 
-    private fun startRecording(into: Insertion?) {
+    private fun startRecording(into: Insertion?, stayOnScreen: Boolean = false) {
         if (mode != Mode.IDLE) return
         refreshPackageSets()
         insertion = into
         recorded.clear()
         sentTouches.clear()
         val continuing = into != null && into.at > 0
-        // Continuing a task starts in the app it left open; knowing that keeps it from being recorded as "Open app".
-        currentPkg = if (continuing) foregroundPkg().orEmpty() else ""
+        val keepScreen = continuing || stayOnScreen
+        recordingStayOnScreen = stayOnScreen
+        // Continuing or recording on the current screen keeps open apps and pop-ups without forcing Home.
+        val openSnaps = snapshotAppWindows()
+        visibleAppPkgs.clear()
+        openSnaps.forEach { visibleAppPkgs += it.pkg }
+        settledAppWindows.clear()
+        openSnaps.forEach { settledAppWindows[it.id] = it }
+        passiveResizeOrigin.clear()
+        pendingDragCheckUntil = 0L
+        lastDragRecordedAt = 0L
+        currentPkg = if (keepScreen) foregroundPkg().orEmpty() else ""
         keyboardTop = null
         warnedPassword = false
         warnedUnlocatable = false
@@ -278,7 +676,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         imeVisible = isImeOpen()
         recordingStartedAt = SystemClock.uptimeMillis()
         mode = Mode.RECORDING
-        if (!continuing) performGlobalAction(GLOBAL_ACTION_HOME)
+        if (!keepScreen) performGlobalAction(GLOBAL_ACTION_HOME)
+        else if (stayOnScreen && into == null) toast("Recording on current screen (pop-ups kept)")
         lastStepTime = recordingStartedAt
         bar.show(
             getColor(R.color.record), recordingStatus(), alignEnd = false,
@@ -297,17 +696,27 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         "Enter" to { recordEnter() },
         "Wait" to { addWait() },
         "Tap" to { toggleTouchCapture() },
-        "Clip" to { showClipActions() },
+        "More" to { showMoreActions() },
         "Stop" to { stopRecording() },
     )
 
     private fun activeChips(): Set<String> = if (captureTouches) setOf("Tap") else emptySet()
 
-    private fun showClipActions() {
+    private fun showMoreActions() {
         bar.setActions(listOf(
             "Copy" to { startClipCapture(copy = true) },
             "Paste" to { startClipCapture(copy = false) },
-            "Cancel" to { bar.setActions(recordActions(), activeChips()) },
+            "Recents" to {
+                bar.setActions(recordActions(), activeChips())
+                performGlobalAction(GLOBAL_ACTION_RECENTS)
+                addStep(Step(StepType.RECENTS))
+            },
+            "Home" to {
+                bar.setActions(recordActions(), activeChips())
+                performGlobalAction(GLOBAL_ACTION_HOME)
+                addStep(Step(StepType.HOME))
+            },
+            "Done" to { bar.setActions(recordActions(), activeChips()) },
         ))
     }
 
@@ -348,16 +757,20 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
      * container never counts, since its "first text" is just whatever sits at the top of it.
      */
     private fun textNodeAt(x: Int, y: Int): AccessibilityNodeInfo? {
-        val root = topWindowAt(x, y)?.root ?: return null
-        return smallestTextNode(root) { it.contains(x, y) }
+        val win = topWindowAt(x, y) ?: return null
+        val root = win.root ?: return null
+        return smallestTextNode(root, transformFor(win)) { it.contains(x, y) }
     }
 
-    private fun smallestTextNode(root: AccessibilityNodeInfo, where: (Rect) -> Boolean): AccessibilityNodeInfo? {
-        val r = Rect()
+    private fun smallestTextNode(
+        root: AccessibilityNodeInfo,
+        transform: WindowTransform = transformFor(runCatching { root.window }.getOrNull()),
+        where: (Rect) -> Boolean,
+    ): AccessibilityNodeInfo? {
         return collect(root) { n ->
-            n.isVisibleToUser && copyText(n).isNotEmpty() && !coversHalfScreen(n) &&
-                run { n.getBoundsInScreen(r); !r.isEmpty && where(r) }
-        }.minByOrNull { it.getBoundsInScreen(r); r.width().toLong() * r.height() }
+            n.isVisibleToUser && copyText(n).isNotEmpty() && !coversHalfWindow(n, transform) &&
+                nodeBounds(n, transform).let { !it.isEmpty && where(it) }
+        }.minByOrNull { nodeBounds(it, transform).let { r -> r.width().toLong() * r.height() } }
     }
 
     /**
@@ -365,13 +778,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
      * it copies the same thing, not whatever happens to be at that spot on the page this time.
      */
     private fun copyAnchor(node: AccessibilityNodeInfo, value: String): String {
-        val r = Rect()
-        val screen = screenRect()
-        val limit = screen.width().toLong() * screen.height() / 4
+        val area = windowAreaRect(node)
+        val limit = area.width().toLong() * area.height() / 4
+        val tf = transformFor(runCatching { node.window }.getOrNull())
         var current = node.parent
         var depth = 0
         while (current != null && depth < 6) {
-            current.getBoundsInScreen(r)
+            val r = nodeBounds(current, tf)
             if (r.width().toLong() * r.height() > limit) break
             collect(current, limit = 300) { it.isVisibleToUser }
                 .map(::copyText)
@@ -385,13 +798,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     /** True when [label] (a copy step's fixed words) sits next to [node], within the same small area. */
     private fun hasAnchorNear(node: AccessibilityNodeInfo, label: String): Boolean {
-        val r = Rect()
-        val screen = screenRect()
-        val limit = screen.width().toLong() * screen.height() / 4
+        val area = windowAreaRect(node)
+        val limit = area.width().toLong() * area.height() / 4
+        val tf = transformFor(runCatching { node.window }.getOrNull())
         var current = node.parent
         var depth = 0
         while (current != null && depth < 6) {
-            current.getBoundsInScreen(r)
+            val r = nodeBounds(current, tf)
             if (r.width().toLong() * r.height() > limit) break
             if (collect(current, limit = 300) { it.isVisibleToUser && copyText(it).equals(label, ignoreCase = true) }.isNotEmpty()) {
                 return true
@@ -524,7 +937,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     }
 
     /** The copied text in Android's "copied" preview at the bottom of the screen (Android 13 and later), if showing. */
-    private fun clipboardPreview(): String? = windows.asSequence()
+    private fun clipboardPreview(): String? = allWindows().asSequence()
         .mapNotNull { it.root }
         .filter { it.packageName?.toString() == SYSTEM_UI }
         .flatMap { it.findAccessibilityNodeInfosByViewId("$SYSTEM_UI:id/text_preview").asSequence() }
@@ -542,6 +955,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     fun stopRecording() {
         if (mode != Mode.RECORDING) return
+        handler.removeCallbacks(passiveResizeCommit)
+        passiveResizeOrigin.clear()
         // A link whose address hasn't been read yet gets one last try while the page is still on screen.
         for (i in recorded.indices) {
             val step = recorded[i]
@@ -553,6 +968,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         bar.hide()
         sentTouches.clear()
         while (recorded.isNotEmpty() &&
+            !recorded.last().inPopup && recorded.last().type != StepType.DRAG &&
             (recorded.last().pkg in launcherPkgs || recorded.last().type == StepType.HOME)
         ) {
             recorded.removeAt(recorded.lastIndex)
@@ -570,7 +986,14 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             return
         }
         val name = "Task " + DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date())
-        val macro = Macro(UUID.randomUUID().toString(), name, recorded.toMutableList(), recorder = Macro.RECORDER_VERSION)
+        val startMode = if (recordingStayOnScreen) StartMode.CURRENT else StartMode.AUTO
+        val macro = Macro(
+            id = UUID.randomUUID().toString(),
+            name = name,
+            steps = recorded.toMutableList(),
+            recorder = Macro.RECORDER_VERSION,
+            startMode = startMode,
+        )
         MacroStore.upsert(this, macro)
         openMainScreen(macro.id)
     }
@@ -666,11 +1089,19 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     private fun toggleTouchCapture() {
         captureTouches = !captureTouches
-        if (captureTouches) startTouchCapture() else bar.hideTouchCapture()
+        if (captureTouches) {
+            handler.removeCallbacks(passiveResizeCommit)
+            passiveResizeOrigin.clear()
+            startTouchCapture()
+        } else {
+            bar.hideTouchCapture()
+            settledAppWindows.clear()
+            snapshotAppWindows().forEach { settledAppWindows[it.id] = it }
+        }
         bar.setActions(recordActions(), activeChips())
         toast(
-            if (captureTouches) "Every tap is recorded where you touch"
-            else "Tap capture is off. Some taps, like Google search results, may not be recorded.",
+            if (captureTouches) "Every tap and pop-up drag is recorded where you touch"
+            else "Tap capture is off. Live pop-up moves & resizes are still tracked automatically.",
         )
     }
 
@@ -714,31 +1145,349 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             resend(it)
             return
         }
+        val hitWin = topWindowAt(start.x.toInt(), start.y.toInt())
+        val displayId = windowDisplayId(hitWin)
         val slop = ViewConfiguration.get(this).scaledTouchSlop * 2f
-        if (points.any { hypot(it.x - start.x, it.y - start.y) > slop }) {
-            // Scrolls record themselves from the list that moved, so a swipe only needs to reach the app.
-            forwardSwipe(points, durationMs)
+        val isSwipe = points.any { hypot(it.x - start.x, it.y - start.y) > slop }
+        // Touches on a floating keyboard (TYPE_INPUT_METHOD) are passed through without creating bogus tap/drag steps;
+        // the typed characters themselves are recorded via TYPE_VIEW_TEXT_CHANGED.
+        if (hitWin?.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+            if (isSwipe) {
+                forwardSwipe(points, durationMs, displayId)
+            } else {
+                val long = durationMs >= ViewConfiguration.getLongPressTimeout()
+                val hold = if (long) durationMs.coerceIn(500L, MAX_HOLD_MS) else 0L
+                passOn(
+                    tapPath(start.x, start.y),
+                    PointF(start.x.coerceAtLeast(1f), start.y.coerceAtLeast(1f)),
+                    tapDuration(long, hold),
+                    isTap = true,
+                    long = long,
+                    displayId = displayId,
+                )
+            }
             return
         }
-        recordTouchAt(start.x, start.y, durationMs)
+        if (isSwipe) {
+            captureSwipeOrWindowDrag(points, durationMs, hitWin, displayId)
+            return
+        }
+        recordTouchAt(start.x, start.y, durationMs, hitWin, displayId)
     }
 
-    private fun recordTouchAt(x: Float, y: Float, durationMs: Long) {
-        val node = touchedNode(x.toInt(), y.toInt())
-        // Before the touch reaches the app: a menu's Copy button clears the selection it copies.
-        noteClipboardTap(node)
-        val pkg = node?.packageName?.toString().orEmpty()
+    /**
+     * Forwards a swipe/drag and inspects whether it moved, resized (scaled bigger/smaller), maximized, minimized,
+     * closed, or opened a pop-up window (or opened a sidebar/edge panel). Normal list scrolls still record via
+     * TYPE_VIEW_SCROLLED, while window management gestures become [StepType.DRAG] steps so replay reproduces them.
+     */
+    private fun captureSwipeOrWindowDrag(
+        points: List<PointF>,
+        durationMs: Long,
+        startWin: AccessibilityWindowInfo?,
+        displayId: Int,
+    ) {
+        val start = points.first()
+        val end = points.last()
+        val screen = screenRect()
+        val beforeSnaps = snapshotAppWindows()
+        val beforeWinIds = allWindows().map { it.id }.toSet()
+        val grabbedPopup = popupWindowNear(start.x.toInt(), start.y.toInt())
+        val grabbedBorder = grabbedPopup != null && isNearWindowBorderOrHeader(start.x.toInt(), start.y.toInt(), grabbedPopup.bounds)
+        val edgePx = dp(24)
+        val isEdgeGesture = start.x <= edgePx || start.x >= screen.width() - edgePx ||
+            start.y <= dp(36) || start.y >= screen.height() - dp(36)
+        val scrollBefore = lastScrollEventTime
+        val stepsCountBefore = recorded.size
+        val startedAt = SystemClock.uptimeMillis()
+        val clampedDur = durationMs.coerceIn(120L, 5000L)
+        pendingDragCheckUntil = startedAt + clampedDur + DRAG_SETTLE_MS + 600L
+
+        forwardSwipe(points, clampedDur, displayId)
+
+        handler.postDelayed({
+            if (mode != Mode.RECORDING) return@postDelayed
+            val afterSnaps = snapshotAppWindows()
+            val afterWinIds = allWindows().map { it.id }.toSet()
+            val didScroll = lastScrollEventTime > scrollBefore
+            val changePx = dp(MIN_WINDOW_CHANGE_DP)
+
+            // 1. Check if an existing window (prioritizing the grabbed pop-up) moved or scaled bigger/smaller.
+            val beforeByPkg = beforeSnaps.associateBy { it.pkg }
+            val afterByPkg = afterSnaps.associateBy { it.pkg }
+            val orderedPkgs = buildList {
+                grabbedPopup?.pkg?.let(::add)
+                beforeSnaps.forEach { if (it.pkg !in this) add(it.pkg) }
+            }
+            var changedPkg: String? = null
+            var beforeRect: Rect? = null
+            var afterRect: Rect? = null
+            for (p in orderedPkgs) {
+                val b = beforeByPkg[p] ?: continue
+                val a = afterByPkg[p] ?: continue
+                val movedOrResized = abs(a.bounds.left - b.bounds.left) >= changePx ||
+                    abs(a.bounds.top - b.bounds.top) >= changePx ||
+                    abs(a.bounds.right - b.bounds.right) >= changePx ||
+                    abs(a.bounds.bottom - b.bounds.bottom) >= changePx
+                if (movedOrResized) {
+                    changedPkg = p
+                    beforeRect = b.bounds
+                    afterRect = a.bounds
+                    break
+                }
+            }
+
+            if (changedPkg != null && beforeRect != null && afterRect != null) {
+                // Resizing a pop-up often makes its list reflow and emit a fake scroll event; drop that reflow scroll.
+                if (recorded.size > stepsCountBefore &&
+                    recorded.last().type == StepType.SCROLL &&
+                    recorded.last().pkg == changedPkg
+                ) {
+                    recorded.removeAt(recorded.lastIndex)
+                }
+                ignoreScrollUntil = SystemClock.uptimeMillis() + 900L
+                val areaBefore = beforeRect.width().toLong() * beforeRect.height()
+                val areaAfter = afterRect.width().toLong() * afterRect.height()
+                val wDiff = abs(afterRect.width() - beforeRect.width())
+                val hDiff = abs(afterRect.height() - beforeRect.height())
+                val label = when {
+                    isFullScreenRect(afterRect, screen) && !isFullScreenRect(beforeRect, screen) -> "Maximize pop-up"
+                    !isFullScreenRect(afterRect, screen) && isFullScreenRect(beforeRect, screen) -> "Shrink to pop-up"
+                    wDiff >= changePx || hDiff >= changePx ->
+                        if (areaAfter > areaBefore) "Resize pop-up (bigger)" else "Resize pop-up (smaller)"
+                    else -> "Move pop-up"
+                }
+                addDragStep(
+                    pkg = changedPkg,
+                    winPkg = changedPkg,
+                    points = points,
+                    durationMs = clampedDur.coerceAtLeast(250L),
+                    winBounds = beforeRect,
+                    targetWinBounds = afterRect,
+                    inPopup = true,
+                    desc = label,
+                )
+                return@postDelayed
+            }
+
+            // 2. Check if the grabbed pop-up was minimized to a bubble or closed by dragging.
+            if (grabbedPopup != null && grabbedPopup.pkg !in afterByPkg) {
+                val newSystemBubble = (afterWinIds - beforeWinIds).isNotEmpty()
+                val label = if (newSystemBubble) "Minimize pop-up" else "Close pop-up"
+                addDragStep(
+                    pkg = grabbedPopup.pkg,
+                    winPkg = grabbedPopup.pkg,
+                    points = points,
+                    durationMs = clampedDur.coerceAtLeast(250L),
+                    winBounds = grabbedPopup.bounds,
+                    targetWinBounds = Rect(),
+                    inPopup = true,
+                    desc = label,
+                )
+                return@postDelayed
+            }
+
+            // 3. Check if dragging opened a brand-new pop-up window (e.g. from Smart Sidebar / Edge Panel / corner gesture).
+            val openedPopup = afterSnaps.firstOrNull { a ->
+                a.isPopup && beforeByPkg[a.pkg]?.isPopup != true
+            }
+            if (openedPopup != null) {
+                visibleAppPkgs += openedPopup.pkg
+                currentPkg = openedPopup.pkg
+                val startPkg = startWin?.root?.packageName?.toString().orEmpty()
+                addDragStep(
+                    pkg = startPkg.ifEmpty { openedPopup.pkg },
+                    winPkg = openedPopup.pkg,
+                    points = points,
+                    durationMs = clampedDur.coerceAtLeast(250L),
+                    winBounds = grabbedPopup?.bounds ?: Rect(),
+                    targetWinBounds = openedPopup.bounds,
+                    inPopup = true,
+                    desc = "Open pop-up",
+                )
+                return@postDelayed
+            }
+
+            // 4. Non-scroll system/edge/border drag (opening Edge Panel / Smart Sidebar / Moto Sidebar / dragging a handle).
+            val newWindowOpened = (afterWinIds - beforeWinIds).isNotEmpty()
+            if (!didScroll && (newWindowOpened || isEdgeGesture || grabbedBorder)) {
+                val startPkg = startWin?.root?.packageName?.toString().orEmpty()
+                val label = when {
+                    isEdgeGesture -> "Edge swipe"
+                    grabbedBorder -> "Drag pop-up"
+                    else -> "Drag"
+                }
+                addDragStep(
+                    pkg = startPkg,
+                    winPkg = grabbedPopup?.pkg.orEmpty(),
+                    points = points,
+                    durationMs = clampedDur.coerceAtLeast(220L),
+                    winBounds = grabbedPopup?.bounds ?: startWin?.let { Rect().also(it::getBoundsInScreen) } ?: Rect(),
+                    targetWinBounds = Rect(),
+                    inPopup = grabbedPopup != null,
+                    desc = label,
+                )
+            }
+        }, clampedDur + DRAG_SETTLE_MS)
+    }
+
+    private fun isNearWindowBorderOrHeader(x: Int, y: Int, r: Rect): Boolean {
+        val edge = dp(32)
+        val header = dp(48)
+        val nearX = x in (r.left - edge)..(r.left + edge) || x in (r.right - edge)..(r.right + edge)
+        val nearY = y in (r.top - header)..(r.top + header) || y in (r.bottom - edge)..(r.bottom + edge)
+        val withinExpanded = x in (r.left - edge)..(r.right + edge) && y in (r.top - header)..(r.bottom + edge)
+        return withinExpanded && (nearX || nearY)
+    }
+
+    private fun addDragStep(
+        pkg: String,
+        winPkg: String,
+        points: List<PointF>,
+        durationMs: Long,
+        winBounds: Rect,
+        targetWinBounds: Rect,
+        inPopup: Boolean,
+        desc: String,
+    ) {
+        val start = points.first()
+        val end = points.last()
+        val screen = screenRect()
+        lastDragRecordedAt = SystemClock.uptimeMillis()
+        lastActionAt = lastDragRecordedAt
+        addStep(
+            Step(
+                type = StepType.DRAG,
+                pkg = pkg,
+                winPkg = winPkg,
+                desc = desc,
+                bounds = Rect(start.x.toInt() - 1, start.y.toInt() - 1, start.x.toInt() + 1, start.y.toInt() + 1),
+                tapX = start.x,
+                tapY = start.y,
+                endX = end.x,
+                endY = end.y,
+                screenW = screen.width(),
+                screenH = screen.height(),
+                holdMs = durationMs.coerceIn(220L, 4500L),
+                winBounds = Rect(winBounds),
+                targetWinBounds = Rect(targetWinBounds),
+                inPopup = inPopup,
+                pathPoints = encodePath(points),
+            ),
+        )
+        bar.showTapIndicator(end.x, end.y, R.color.record)
+        settledAppWindows.clear()
+        snapshotAppWindows().forEach { settledAppWindows[it.id] = it }
+    }
+
+    private fun recordTouchAt(
+        x: Float,
+        y: Float,
+        durationMs: Long,
+        preHitWin: AccessibilityWindowInfo? = null,
+        displayId: Int = Display.DEFAULT_DISPLAY,
+    ) {
+        val xi = x.toInt()
+        val yi = y.toInt()
+        val hitWin = preHitWin ?: topWindowAt(xi, yi)
+        val hitPkg = hitWin?.root?.packageName?.toString().orEmpty()
         val long = durationMs >= ViewConfiguration.getLongPressTimeout()
         val recordedHold = if (long) durationMs.coerceIn(500L, MAX_HOLD_MS) else 0L
         val stepType = if (long) StepType.LONG_CLICK else StepType.CLICK
-        val spot = Rect(x.toInt() - 1, y.toInt() - 1, x.toInt() + 1, y.toInt() + 1)
+        val screen = screenRect()
+        val spot = Rect(xi - 1, yi - 1, xi + 1, yi + 1)
+
+        val forwardTap = {
+            passOn(
+                tapPath(x, y), PointF(x.coerceAtLeast(1f), y.coerceAtLeast(1f)), tapDuration(long, recordedHold),
+                isTap = true, long = long, displayId = displayId,
+            )
+        }
+
+        // System / OEM chrome taps: handle nav bar keys cleanly, skip notification shade, and record pop-up controls
+        // (handle pill, Maximize, Minimize, Close, Sidebar, Recents) anchored to their pop-up window when present.
+        if (hitPkg in OEM_CHROME_PKGS) {
+            val nearPopup = popupWindowNear(xi, yi)
+            val node = hitWin?.let { touchedNodeIn(it, xi, yi, WindowTransform.IDENTITY) }
+            // Ignore top status bar / notification shade pulls when no pop-up sits there.
+            if (hitPkg == SYSTEM_UI && yi <= statusBarInset() + dp(6) && nearPopup == null) {
+                forwardTap()
+                return
+            }
+            // Convert 3-button system nav bar taps (Back / Home / Recents) into clean global actions.
+            if (hitPkg == SYSTEM_UI && nearPopup == null && yi >= screen.height() - navigationInset() - dp(12)) {
+                val navTag = (node?.viewIdResourceName.orEmpty() + " " + node?.contentDescription?.toString().orEmpty()).lowercase()
+                val navStep = when {
+                    "recent" in navTag || "overview" in navTag -> Step(StepType.RECENTS)
+                    "home" in navTag -> Step(StepType.HOME)
+                    "back" in navTag -> {
+                        lastBackTime = SystemClock.uptimeMillis()
+                        Step(StepType.BACK)
+                    }
+                    else -> null
+                }
+                if (navStep != null) {
+                    lastClickTime = SystemClock.uptimeMillis()
+                    addStep(navStep)
+                    bar.showTapIndicator(x, y, R.color.record)
+                    ignoreClicksUntil = lastClickTime + 800L
+                    forwardTap()
+                    return
+                }
+            }
+            val chromeBounds = nearPopup?.bounds ?: hitWin?.let { Rect().also(it::getBoundsInScreen) } ?: Rect()
+            val step = if (node != null) {
+                val described = describeNode(stepType, hitPkg, node, tapX = x, tapY = y, holdMs = recordedHold)
+                val base = if (described.hasIdentity) described else described.copy(bounds = spot)
+                base.copy(
+                    pkg = hitPkg,
+                    winPkg = nearPopup?.pkg.orEmpty(),
+                    winBounds = chromeBounds,
+                    inPopup = nearPopup != null,
+                )
+            } else {
+                Step(
+                    type = stepType,
+                    pkg = hitPkg,
+                    winPkg = nearPopup?.pkg.orEmpty(),
+                    bounds = spot,
+                    tapX = x,
+                    tapY = y,
+                    screenW = screen.width(),
+                    screenH = screen.height(),
+                    holdMs = recordedHold,
+                    winBounds = chromeBounds,
+                    inPopup = nearPopup != null,
+                )
+            }
+            lastClickTime = SystemClock.uptimeMillis()
+            addStep(step)
+            bar.showTapIndicator(x, y, R.color.record)
+            ignoreClicksUntil = lastClickTime + recordedHold + 1000L
+            forwardTap()
+            return
+        }
+
+        val tf = transformFor(hitWin)
+        val node = if (hitWin != null) touchedNodeIn(hitWin, xi, yi, tf) else touchedNode(xi, yi)
+        // Before the touch reaches the app: a menu's Copy button clears the selection it copies.
+        noteClipboardTap(node)
+        val pkg = node?.packageName?.toString().orEmpty()
+        val hitWinRect = hitWin?.let { Rect().also(it::getBoundsInScreen) } ?: Rect()
+        val hitInPopup = hitWin != null && isPopupWindow(hitWin)
         val step = if (node != null && pkg.isNotEmpty() && pkg !in ignoredPkgs) {
             val described = describeNode(stepType, pkg, node, tapX = x, tapY = y, holdMs = recordedHold)
             // With no label or ID to look for, replay can only use the position, so keep the exact spot touched.
-            if (described.hasIdentity) described else described.copy(bounds = spot)
+            val base = if (described.hasIdentity) described else described.copy(bounds = spot)
+            if (base.winBounds.isEmpty && !hitWinRect.isEmpty) {
+                base.copy(winBounds = hitWinRect, inPopup = hitInPopup)
+            } else {
+                base
+            }
         } else {
-            val screen = screenRect()
-            val fallbackPkg = activeWindowPkg(x.toInt(), y.toInt())
+            val fallbackPkg = activeWindowPkg(xi, yi)
+            val fallbackWin = liveWindowFor(fallbackPkg, preferPopup = null)
+            val fallbackBounds = fallbackWin?.let { Rect().also(it::getBoundsInScreen) } ?: hitWinRect
+            val fallbackPopup = fallbackWin?.let { isPopupWindow(it) } ?: hitInPopup
             Step(
                 type = stepType,
                 pkg = fallbackPkg,
@@ -748,23 +1497,34 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 screenW = screen.width(),
                 screenH = screen.height(),
                 holdMs = recordedHold,
+                winBounds = fallbackBounds,
+                inPopup = fallbackPopup,
             )
+        }
+        // Tapping directly on an already-visible app (pop-up or main screen) switches focus to it without launching.
+        if (step.pkg.isNotEmpty() && step.pkg !in ignoredPkgs && step.pkg !in launcherPkgs) {
+            currentPkg = step.pkg
+            visibleAppPkgs += step.pkg
         }
         lastClickTime = SystemClock.uptimeMillis()
         addStep(step)
         bar.showTapIndicator(x, y, R.color.record)
         ignoreClicksUntil = lastClickTime + recordedHold + 1000L
-        passOn(
-            tapPath(x, y), PointF(x.coerceAtLeast(1f), y.coerceAtLeast(1f)), tapDuration(long, recordedHold),
-            isTap = true, long = long,
-        )
+        forwardTap()
     }
 
     /** Sends a touch caught while recording on to the app, remembering it in case it lands back on the touch layer. */
-    private fun passOn(path: Path, start: PointF, durationMs: Long, isTap: Boolean, long: Boolean = false) {
+    private fun passOn(
+        path: Path,
+        start: PointF,
+        durationMs: Long,
+        isTap: Boolean,
+        long: Boolean = false,
+        displayId: Int = Display.DEFAULT_DISPLAY,
+    ) {
         val now = SystemClock.uptimeMillis()
         sentTouches.removeAll { it.sentAt > 0L && now - it.sentAt > it.durationMs + ECHO_WINDOW_MS + 1000L }
-        val touch = SentTouch(path, start, durationMs, isTap, long)
+        val touch = SentTouch(path, start, durationMs, isTap, long, displayId)
         sentTouches += touch
         send(touch)
     }
@@ -772,6 +1532,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private fun send(touch: SentTouch) {
         gesture(
             GestureDescription.StrokeDescription(touch.path, 0, touch.durationMs),
+            displayId = touch.displayId,
             onSend = { touch.sentAt = SystemClock.uptimeMillis() },
         ) { }
     }
@@ -800,28 +1561,27 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     }
 
     private fun activeWindowPkg(x: Int, y: Int): String {
-        val bounds = Rect()
-        val pkg = windows
+        val pkg = allWindows()
             .sortedByDescending { it.layer }
             .firstOrNull { w ->
-                w.getBoundsInScreen(bounds)
                 val rootPkg = w.root?.packageName?.toString()
-                w.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
-                    bounds.contains(x, y) && rootPkg != null && rootPkg !in ignoredPkgs
+                w.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    windowCovers(w, x, y) && rootPkg != null && rootPkg !in ignoredPkgs
             }?.root?.packageName?.toString()
         return pkg ?: rootInActiveWindow?.packageName?.toString()?.takeIf { it !in ignoredPkgs }.orEmpty()
     }
 
-    /** The element a touch on [node] activates: its nearest clickable parent, unless that is most of the screen. */
+    /** The element a touch on [node] activates: its nearest clickable parent, unless that is most of its window. */
     private fun tapTarget(node: AccessibilityNodeInfo): AccessibilityNodeInfo {
-        val screen = screenRect()
-        val screenArea = screen.width().toLong() * screen.height()
+        val area = windowAreaRect(node)
+        val winArea = area.width().toLong() * area.height()
+        val tf = transformFor(runCatching { node.window }.getOrNull())
         var current: AccessibilityNodeInfo? = node
         var depth = 0
         while (current != null && depth < 6) {
             if (current.isClickable || current.isLongClickable || current.isEditable) {
-                val r = Rect().also(current::getBoundsInScreen)
-                return if (r.width().toLong() * r.height() < screenArea / 2) current else node
+                val r = nodeBounds(current, tf)
+                return if (r.width().toLong() * r.height() < winArea / 2) current else node
             }
             current = current.parent
             depth++
@@ -829,26 +1589,124 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         return node
     }
 
-    private fun forwardSwipe(points: List<PointF>, durationMs: Long) {
+    private fun forwardSwipe(points: List<PointF>, durationMs: Long, displayId: Int = Display.DEFAULT_DISPLAY) {
         val screen = screenRect()
         val onScreen = points.map { p -> PointF(p.x.coerceIn(1f, screen.width() - 1f), p.y.coerceIn(1f, screen.height() - 1f)) }
         val path = Path()
         onScreen.forEachIndexed { i, p -> if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y) }
-        passOn(path, onScreen.first(), durationMs.coerceIn(100L, 5000L), isTap = false)
+        passOn(path, onScreen.first(), durationMs.coerceIn(100L, 5000L), isTap = false, displayId = displayId)
     }
 
-    /** Keeps the touch layer off the keyboard so typing goes straight to it, and notes when the keyboard opens or closes. */
+    /**
+     * Keeps the touch layer off a docked keyboard so typing goes straight to it (while leaving floating keyboards and
+     * pop-up windows below/beside the keyboard touch-captured), updates visible app tracking, and detects live pop-up
+     * moves or resizes when Tap capture is off.
+     */
     private fun onWindowsChanged() {
-        val keyboard = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
-        val top = keyboard?.let { w -> Rect().also { w.getBoundsInScreen(it) }.top }
+        val all = allWindows()
+        val screen = screenRect()
+        val keyboard = all.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        val kbRect = keyboard?.let { w -> Rect().also(w::getBoundsInScreen) }?.takeIf { !it.isEmpty }
+        val top = kbRect?.top
         if ((top == null) != (keyboardTop == null)) lastLayoutChangeAt = SystemClock.uptimeMillis()
         val closed = keyboardTop != null && top == null
         keyboardTop = top
         imeVisible = top != null
         if (closed && mode == Mode.RECORDING) onKeyboardClosed()
-        // Some keyboards report a window covering most of the screen; keep catching touches there and pass key
-        // presses on like any other tap instead of leaving the screen uncaught.
-        bar.setCaptureBottom(top?.takeIf { it > screenRect().height() * 0.3f })
+        // Only trim the capture layer for a full-width bottom-docked keyboard with no pop-up window sitting below it.
+        // Floating keyboards (common with pop-up windows) stay covered and have their touches forwarded directly.
+        val dockedBottomKb = kbRect != null &&
+            kbRect.top > screen.height() * 0.3f &&
+            kbRect.width() >= screen.width() * 0.85f &&
+            kbRect.bottom >= screen.height() - dp(80)
+        val popupBelowKb = dockedBottomKb && kbRect != null && all.any { w ->
+            isPopupWindow(w, all) && Rect().also(w::getBoundsInScreen).bottom > kbRect.top + dp(24)
+        }
+        bar.setCaptureBottom(if (dockedBottomKb && !popupBelowKb) top else null)
+
+        if (mode == Mode.RECORDING) {
+            val snaps = snapshotAppWindows()
+            visibleAppPkgs.clear()
+            snaps.forEach { visibleAppPkgs += it.pkg }
+            // When Tap capture is turned off (live dragging/resizing), watch for pop-up window moves & scalings.
+            val now = SystemClock.uptimeMillis()
+            if (!bar.isCapturing && now > pendingDragCheckUntil && now - lastDragRecordedAt > 1200L) {
+                val changePx = dp(MIN_WINDOW_CHANGE_DP)
+                var anyChanged = false
+                for (snap in snaps) {
+                    val prev = settledAppWindows[snap.id]
+                    if (prev != null && prev.pkg == snap.pkg && (prev.isPopup || snap.isPopup)) {
+                        val movedOrResized = abs(snap.bounds.left - prev.bounds.left) >= changePx ||
+                            abs(snap.bounds.top - prev.bounds.top) >= changePx ||
+                            abs(snap.bounds.right - prev.bounds.right) >= changePx ||
+                            abs(snap.bounds.bottom - prev.bounds.bottom) >= changePx
+                        if (movedOrResized) {
+                            passiveResizeOrigin.putIfAbsent(snap.id, prev)
+                            anyChanged = true
+                        }
+                    }
+                }
+                if (anyChanged) {
+                    handler.removeCallbacks(passiveResizeCommit)
+                    handler.postDelayed(passiveResizeCommit, PASSIVE_RESIZE_SETTLE_MS)
+                }
+            } else if (now > pendingDragCheckUntil) {
+                settledAppWindows.clear()
+                snaps.forEach { settledAppWindows[it.id] = it }
+            }
+        }
+    }
+
+    /** Records synthesized move/resize steps after the user finishes live-dragging a pop-up with Tap capture off. */
+    private fun commitPassiveResizes() {
+        if (mode != Mode.RECORDING || passiveResizeOrigin.isEmpty()) return
+        val screen = screenRect()
+        val snapsById = snapshotAppWindows().associateBy { it.id }
+        val changePx = dp(MIN_WINDOW_CHANGE_DP)
+        val origins = passiveResizeOrigin.toMap()
+        passiveResizeOrigin.clear()
+        for ((id, orig) in origins) {
+            val cur = snapsById[id] ?: continue
+            val b = orig.bounds
+            val a = cur.bounds
+            val wDiff = abs(a.width() - b.width())
+            val hDiff = abs(a.height() - b.height())
+            val moved = abs(a.left - b.left) >= changePx || abs(a.top - b.top) >= changePx ||
+                abs(a.right - b.right) >= changePx || abs(a.bottom - b.bottom) >= changePx
+            if (!moved) continue
+            val areaBefore = b.width().toLong() * b.height()
+            val areaAfter = a.width().toLong() * a.height()
+            val isResize = wDiff >= changePx || hDiff >= changePx
+            val label = when {
+                isFullScreenRect(a, screen) && !isFullScreenRect(b, screen) -> "Maximize pop-up"
+                !isFullScreenRect(a, screen) && isFullScreenRect(b, screen) -> "Shrink to pop-up"
+                isResize -> if (areaAfter > areaBefore) "Resize pop-up (bigger)" else "Resize pop-up (smaller)"
+                else -> "Move pop-up"
+            }
+            val inset = dp(8).toFloat()
+            val (startPt, endPt) = if (isResize) {
+                val leftMoved = abs(a.left - b.left) > abs(a.right - b.right)
+                val sx = if (leftMoved) b.left + inset else b.right - inset
+                val ex = if (leftMoved) a.left + inset else a.right - inset
+                val sy = b.bottom - inset
+                val ey = a.bottom - inset
+                PointF(sx, sy) to PointF(ex, ey)
+            } else {
+                PointF(b.exactCenterX(), b.top + dp(12).toFloat()) to PointF(a.exactCenterX(), a.top + dp(12).toFloat())
+            }
+            addDragStep(
+                pkg = cur.pkg,
+                winPkg = cur.pkg,
+                points = listOf(startPt, endPt),
+                durationMs = 450L,
+                winBounds = b,
+                targetWinBounds = a,
+                inPopup = true,
+                desc = label,
+            )
+        }
+        settledAppWindows.clear()
+        snapsById.values.forEach { settledAppWindows[it.id] = it }
     }
 
     /**
@@ -872,18 +1730,51 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     }
 
     private fun nodeAt(x: Int, y: Int): AccessibilityNodeInfo? {
-        val root = topWindowAt(x, y)?.root ?: return null
-        return smallestNodeAt(root, x, y)
+        val win = topWindowAt(x, y) ?: return null
+        val root = win.root ?: return null
+        return smallestNodeAt(root, x, y, transformFor(win))
     }
 
-    /** The window a finger at (x, y) lands in: the topmost one there, leaving out Replay's own overlays. */
-    private fun topWindowAt(x: Int, y: Int): AccessibilityWindowInfo? = windows
-        .sortedByDescending { it.layer }
-        .firstOrNull { w ->
-            val rootPkg = w.root?.packageName?.toString()
-            w.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
-                rootPkg != null && rootPkg != packageName && windowCovers(w, x, y)
+    /**
+     * The window a finger at (x, y) lands in: the topmost real window there, leaving out Replay's own overlays and
+     * skipping transparent OEM border/shadow overlays that have no interactive control at (x, y).
+     */
+    private fun topWindowAt(x: Int, y: Int): AccessibilityWindowInfo? {
+        val ordered = allWindows().sortedByDescending { it.layer }
+        for (w in ordered) {
+            if (w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+            val root = w.root ?: continue
+            val rootPkg = root.packageName?.toString() ?: continue
+            if (rootPkg == packageName) continue
+            if (!windowCovers(w, x, y)) continue
+            if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION || w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                return w
+            }
+            // System/OEM overlay window (Samsung Pop-up toolbar, Realme Smart Sidebar, Moto Freeform chrome, or
+            // transparent shadow frame): only claim the touch if there is actually a real control at (x, y).
+            if (windowHasInteractiveAt(w, root, x, y)) return w
         }
+        return null
+    }
+
+    /** True when a system/OEM overlay window has a real clickable or labelled control at (x, y) rather than an empty frame. */
+    private fun windowHasInteractiveAt(
+        window: AccessibilityWindowInfo,
+        root: AccessibilityNodeInfo,
+        x: Int,
+        y: Int,
+    ): Boolean {
+        val winRect = Rect().also(window::getBoundsInScreen)
+        val winArea = winRect.width().toLong() * winRect.height()
+        val hit = touchTargetIn(root, x, y, WindowTransform.IDENTITY)
+        if (hit != null) {
+            val r = Rect().also(hit::getBoundsInScreen)
+            if (r.width().toLong() * r.height() < winArea * 0.85 || visibleText(hit).isNotEmpty()) return true
+        }
+        val small = smallestNodeAt(root, x, y, WindowTransform.IDENTITY) ?: return false
+        val sr = Rect().also(small::getBoundsInScreen)
+        return sr.width().toLong() * sr.height() < winArea * 0.5 && (isTouchable(small) || visibleText(small).isNotEmpty())
+    }
 
     private fun windowCovers(window: AccessibilityWindowInfo, x: Int, y: Int): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -905,17 +1796,22 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
      * top first, down to the deepest element that reacts to touch. A floating button or a bottom bar drawn over a list
      * wins over the list item underneath, even though the item is smaller.
      */
-    private fun touchTargetIn(node: AccessibilityNodeInfo, x: Int, y: Int, depth: Int = 0): AccessibilityNodeInfo? {
+    private fun touchTargetIn(
+        node: AccessibilityNodeInfo,
+        x: Int,
+        y: Int,
+        transform: WindowTransform = transformFor(runCatching { node.window }.getOrNull()),
+        depth: Int = 0,
+    ): AccessibilityNodeInfo? {
         if (depth > 40) return null
-        val r = Rect()
         val children = (0 until node.childCount).mapNotNull { i ->
             val child = node.getChild(i) ?: return@mapNotNull null
-            child.getBoundsInScreen(r)
+            val r = nodeBounds(child, transform)
             if (child.isVisibleToUser && r.contains(x, y)) IndexedValue(i, child) else null
         }.sortedWith(
             compareByDescending<IndexedValue<AccessibilityNodeInfo>> { drawingOrder(it.value) }.thenByDescending { it.index },
         )
-        for (child in children) touchTargetIn(child.value, x, y, depth + 1)?.let { return it }
+        for (child in children) touchTargetIn(child.value, x, y, transform, depth + 1)?.let { return it }
         return node.takeIf(::isTouchable)
     }
 
@@ -943,40 +1839,54 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         return null
     }
 
-    private fun coversHalfScreen(node: AccessibilityNodeInfo): Boolean {
-        val screen = screenRect()
-        val r = Rect().also(node::getBoundsInScreen)
-        return r.width().toLong() * r.height() >= screen.width().toLong() * screen.height() / 2
+    private fun coversHalfWindow(node: AccessibilityNodeInfo, transform: WindowTransform? = null): Boolean {
+        val area = windowAreaRect(node)
+        val r = nodeBounds(node, transform)
+        return r.width().toLong() * r.height() >= area.width().toLong() * area.height() / 2
+    }
+
+    private fun touchedNodeIn(
+        window: AccessibilityWindowInfo,
+        x: Int,
+        y: Int,
+        transform: WindowTransform = transformFor(window),
+    ): AccessibilityNodeInfo? {
+        val root = window.root ?: return null
+        touchTargetIn(root, x, y, transform)?.takeIf { !coversHalfWindow(it, transform) }?.let { return it }
+        return smallestNodeAt(root, x, y, transform)?.let(::tapTarget)
     }
 
     /** What a recorded touch pressed: the real control under the finger, or the labelled element there. */
     private fun touchedNode(x: Int, y: Int): AccessibilityNodeInfo? {
-        val root = topWindowAt(x, y)?.root ?: return null
-        touchTargetIn(root, x, y)?.takeIf { !coversHalfScreen(it) }?.let { return it }
-        return smallestNodeAt(root, x, y)?.let(::tapTarget)
+        val win = topWindowAt(x, y) ?: return null
+        return touchedNodeIn(win, x, y, transformFor(win))
     }
 
     /**
-     * True when a finger at [point] would press [target] (or something inside it), not a toolbar, bottom bar, floating
-     * button, keyboard or dialog drawn over it.
+     * True when a finger at [point] would press [target] (or something inside it), not a pop-up window, toolbar,
+     * bottom bar, floating button, keyboard or dialog drawn over it.
      */
     private fun pointHits(target: AccessibilityNodeInfo, point: PointF): Boolean {
         val x = point.x.toInt()
         val y = point.y.toInt()
-        if (!Rect().also(target::getBoundsInScreen).contains(x, y)) return false
+        val targetWin = runCatching { target.window }.getOrNull()
+        val targetTf = transformFor(targetWin)
+        if (!nodeBounds(target, targetTf).contains(x, y)) return false
+        val winRect = targetWin?.let { Rect().also(it::getBoundsInScreen) }
+        if (winRect != null && !winRect.isEmpty && !winRect.contains(x, y)) return false
         val window = topWindowAt(x, y) ?: return true
         if (window.id != target.windowId) return false
         val root = window.root ?: return true
         // Nothing there reacts to touch as far as Android can tell (custom drawing): the target handles it itself.
-        val pressed = touchTargetIn(root, x, y) ?: return true
+        val pressed = touchTargetIn(root, x, y, transformFor(window)) ?: return true
         return isInside(pressed, target) || pressed == touchableAround(target)
     }
 
     /** The preferred spot when a finger there presses [node]; otherwise the closest spot on it that does. */
     private fun safePoint(node: AccessibilityNodeInfo, preferred: PointF): PointF? {
         if (pointHits(node, preferred)) return preferred
-        val visible = Rect().also(node::getBoundsInScreen)
-        if (!visible.intersect(screenRect()) || visible.isEmpty) return null
+        val visible = nodeBounds(node)
+        if (!visible.intersect(screenRect()) || !visible.intersect(windowAreaRect(node)) || visible.isEmpty) return null
         val fractions = listOf(0.1f, 0.3f, 0.5f, 0.7f, 0.9f)
         return fractions
             .flatMap { fx -> fractions.map { fy -> PointF(visible.left + visible.width() * fx, visible.top + visible.height() * fy) } }
@@ -986,14 +1896,14 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     /**
      * The element a recorded tap was measured against. Words are often found on the text inside the button that was
-     * pressed, so look up to the control around it whose size matches the recorded one.
+     * pressed, so look up to the control around it whose size matches the recorded one (scaled for any pop-up resize).
      */
     private fun anchorFor(node: AccessibilityNodeInfo, step: Step): AccessibilityNodeInfo {
-        val b = step.bounds
+        val b = expectedBounds(step)
         if (b.width() <= 4 || b.height() <= 4 || isTouchable(node)) return node
-        val r = Rect()
+        val tf = transformFor(runCatching { node.window }.getOrNull())
         val sizeDiff = { n: AccessibilityNodeInfo ->
-            n.getBoundsInScreen(r)
+            val r = nodeBounds(n, tf)
             abs(r.width() - b.width()) + abs(r.height() - b.height())
         }
         var best = node
@@ -1017,21 +1927,23 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private fun spotTarget(step: Step, point: PointF): AccessibilityNodeInfo? {
         val x = point.x.toInt()
         val y = point.y.toInt()
-        val root = topWindowAt(x, y)?.root ?: return null
+        val win = topWindowAt(x, y) ?: return null
+        val root = win.root ?: return null
         val pkg = root.packageName?.toString().orEmpty()
         if (step.pkg.isNotEmpty() && pkg != step.pkg) return null
         if (step.pkg.isEmpty() && pkg in ignoredPkgs) return null
-        return touchTargetIn(root, x, y) ?: smallestNodeAt(root, x, y)
+        val tf = transformFor(win)
+        return touchTargetIn(root, x, y, tf) ?: smallestNodeAt(root, x, y, tf)
     }
 
-    private fun windowIds(): Set<Int> = windows.map { it.id }.toSet()
+    private fun windowIds(): Set<Int> = allWindows().map { it.id }.toSet()
 
     /**
      * Closes a system popup that opened since [before] (like the "Choose input method" picker that the keyboard's
      * switch button opens), so a wrong guess at a key doesn't block every step after it. Returns true if it did.
      */
     private fun dismissNewPopup(before: Set<Int>): Boolean {
-        val popup = windows.firstOrNull { w ->
+        val popup = allWindows().firstOrNull { w ->
             if (w.id in before) return@firstOrNull false
             val pkg = w.root?.packageName?.toString().orEmpty()
             w.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
@@ -1112,12 +2024,16 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         return maxOf(fromWindow, fromResources)
     }
 
-    private fun smallestNodeAt(root: AccessibilityNodeInfo, x: Int, y: Int): AccessibilityNodeInfo? {
-        val bounds = Rect()
+    private fun smallestNodeAt(
+        root: AccessibilityNodeInfo,
+        x: Int,
+        y: Int,
+        transform: WindowTransform = transformFor(runCatching { root.window }.getOrNull()),
+    ): AccessibilityNodeInfo? {
         var best: AccessibilityNodeInfo? = null
         var bestArea = Long.MAX_VALUE
         collect(root) { node ->
-            node.getBoundsInScreen(bounds)
+            val bounds = nodeBounds(node, transform)
             if (node.isVisibleToUser && bounds.contains(x, y)) {
                 val area = bounds.width().toLong() * bounds.height()
                 if (area <= bestArea) {
@@ -1175,10 +2091,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     }
 
     private fun isImeOpen(): Boolean =
-        windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        allWindows().any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
 
     private fun activeAppPackage(): String {
-        val topApp = windows
+        val topApp = allWindows()
             .sortedByDescending { it.layer }
             .firstOrNull { w ->
                 w.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
@@ -1197,7 +2113,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         if (!node.isVisibleToUser || !node.isSelected) return
         if (!node.isClickable && node.parent?.isClickable != true) return
         if (visibleText(node).isEmpty()) return
-        val bounds = Rect().also { node.getBoundsInScreen(it) }
+        val bounds = nodeBounds(node)
         if (bounds.isEmpty) return
         lastClickTime = now
         addStep(describe(StepType.CLICK, pkg, event))
@@ -1207,8 +2123,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     /**
      * Apps (the Google app above all, through its home screen feed and search widget) announce windows that never
-     * come to the front. Only the app that owns the focused full-screen window counts as opened; when Android hasn't
-     * caught up yet, look again a moment later.
+     * come to the front. Only the app that owns the focused window counts as opened; when Android hasn't caught up
+     * yet, look again a moment later.
      */
     private fun checkForeground(eventPkg: String?) {
         val front = foregroundPkg()
@@ -1221,23 +2137,44 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     }
 
     private fun foregroundPkg(): String? {
-        val apps = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        val apps = allWindows().filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
         val front = apps.firstOrNull { it.isFocused } ?: apps.firstOrNull { it.isActive } ?: apps.maxByOrNull { it.layer }
         return front?.root?.packageName?.toString()?.takeIf { it.isNotEmpty() && it !in ignoredPkgs }
     }
+
     private fun onWindowChanged(pkg: String) {
         if (pkg in ignoredPkgs || pkg == currentPkg) return
+        val all = allWindows()
+        val frontWin = all
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.root?.packageName?.toString() == pkg }
+            .maxByOrNull { it.layer }
+        val openedAsPopup = frontWin != null && isPopupWindow(frontWin, all)
+        val frontBounds = frontWin?.let { Rect().also(it::getBoundsInScreen) } ?: Rect()
         val foreground = activeAppPackage()
         // Launchers with an embedded Google Discover / search widget emit Google window events while
         // the user is still on the home screen; ignore those until the app actually becomes foreground.
-        if (pkg !in launcherPkgs && foreground in launcherPkgs) return
+        if (!openedAsPopup && pkg !in launcherPkgs && foreground in launcherPkgs) return
+
+        val wasAlreadyVisible = pkg in visibleAppPkgs
         val previous = currentPkg
         currentPkg = pkg
         if (pkg in launcherPkgs) return
+        visibleAppPkgs += pkg
 
         val lastAction = recorded.lastOrNull { it.type != StepType.WAIT && it.type != StepType.SCROLL }
+        // Switching focus directly between a pop-up window and the main screen (two already-open windows) is NOT
+        // launching a new app — the tap/drag on that window was already recorded.
+        if (lastAction != null && (lastAction.pkg == pkg || lastAction.winPkg == pkg)) return
+        if (wasAlreadyVisible && previous.isNotEmpty() && previous !in launcherPkgs) return
+
+        // If a recent drag or OEM chrome tap (e.g. Recents -> Pop-up view, or Smart Sidebar / Edge Panel) opened
+        // this pop-up window, keep those real steps instead of injecting a conflicting LAUNCH_APP.
+        val recentChromeOrDrag = lastAction != null &&
+            (lastAction.type == StepType.DRAG || lastAction.type == StepType.RECENTS || lastAction.pkg in OEM_CHROME_PKGS)
+        if (openedAsPopup && recentChromeOrDrag) return
+
         val fromHome = previous.isEmpty() || previous in launcherPkgs || lastAction?.pkg in launcherPkgs
-        if (fromHome) {
+        if (fromHome && !openedAsPopup) {
             val lastHomeTap = recorded.lastOrNull()?.takeIf { it.pkg in launcherPkgs }
             if (lastHomeTap != null && pkg == GOOGLE_APP && isSearchWidgetTap(lastHomeTap)) {
                 // The home screen's Google search bar opens Google's search screen, not the app's main page,
@@ -1249,6 +2186,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             // name is kept: on phones with cloned apps it tells the original and the clone apart.
             val iconName = listOfNotNull(lastHomeTap?.text, lastHomeTap?.desc).maxByOrNull { it.length }.orEmpty()
             while (recorded.isNotEmpty() &&
+                !recorded.last().inPopup && recorded.last().type != StepType.DRAG &&
                 (recorded.last().pkg in launcherPkgs || recorded.last().type == StepType.HOME)
             ) {
                 recorded.removeAt(recorded.lastIndex)
@@ -1267,16 +2205,42 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             return
         }
         val causedByAction = lastAction != null &&
-            (lastAction.pkg.isEmpty() || lastAction.pkg == previous) &&
-            lastAction.type in setOf(StepType.CLICK, StepType.LONG_CLICK, StepType.BACK, StepType.SET_TEXT, StepType.ENTER)
+            (lastAction.pkg.isEmpty() || lastAction.pkg == previous || lastAction.pkg in OEM_CHROME_PKGS) &&
+            lastAction.type in setOf(StepType.CLICK, StepType.LONG_CLICK, StepType.BACK, StepType.SET_TEXT, StepType.ENTER, StepType.DRAG)
         if (causedByAction) return
+        val screen = screenRect()
         // A link opened in an in-app browser: reopening the browser's own main screen would show something else.
-        if (pkg in browserPkgs) addLinkStep(pkg) else addStep(Step(StepType.LAUNCH_APP, pkg = pkg, fresh = false))
+        if (pkg in browserPkgs) {
+            addLinkStep(pkg, inPopup = openedAsPopup, winBounds = frontBounds)
+        } else {
+            addStep(
+                Step(
+                    StepType.LAUNCH_APP,
+                    pkg = pkg,
+                    fresh = fromHome && !openedAsPopup,
+                    screenW = screen.width(),
+                    screenH = screen.height(),
+                    winBounds = frontBounds,
+                    inPopup = openedAsPopup,
+                ),
+            )
+        }
     }
 
     /** Records "open this link", filling in the address once the browser shows it. */
-    private fun addLinkStep(pkg: String) {
-        addStep(Step(StepType.OPEN_URL, pkg = pkg, fresh = false))
+    private fun addLinkStep(pkg: String, inPopup: Boolean = false, winBounds: Rect = Rect()) {
+        val screen = screenRect()
+        addStep(
+            Step(
+                StepType.OPEN_URL,
+                pkg = pkg,
+                fresh = false,
+                screenW = screen.width(),
+                screenH = screen.height(),
+                winBounds = winBounds,
+                inPopup = inPopup,
+            ),
+        )
         fillLink(recorded.lastIndex, pkg, attempt = 0)
     }
 
@@ -1336,7 +2300,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         tapY: Float = -1f,
         holdMs: Long = 0L,
     ): Step {
-        val bounds = Rect().also { node?.getBoundsInScreen(it) }
+        val win = runCatching { node?.window }.getOrNull()
+        val tf = transformFor(win)
+        val bounds = if (node != null) nodeBounds(node, tf) else Rect()
+        val winBounds = if (win != null) Rect().also(win::getBoundsInScreen) else Rect()
+        val inPopup = win != null && isPopupWindow(win)
         val screen = screenRect()
         val editable = node?.isEditable == true
         var text = if (editable) "" else node?.text?.toString().orEmpty()
@@ -1349,7 +2317,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
         // Widgets report their own package even though they sit inside the launcher's window, so store the
         // window's package: that is where replay has to look for the element.
-        val windowPkg = runCatching { node?.window?.root?.packageName?.toString() }.getOrNull()
+        val windowPkg = runCatching { win?.root?.packageName?.toString() }.getOrNull()
         val step = Step(
             type = type,
             pkg = windowPkg?.takeIf { it.isNotEmpty() } ?: pkg,
@@ -1364,6 +2332,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             screenH = screen.height(),
             holdMs = holdMs,
             nodePath = buildNodePath(node),
+            winBounds = winBounds,
+            inPopup = inPopup,
         )
         if (node == null || (type != StepType.CLICK && type != StepType.LONG_CLICK)) return step
         // A web link is told apart by where it leads. Words on a search result (a site name like "Vercel") repeat
@@ -1400,8 +2370,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private fun onScreen(node: AccessibilityNodeInfo): Boolean {
         if (!node.isVisibleToUser) return false
         if (runCatching { node.extras?.getBoolean(OFFSCREEN_KEY, false) }.getOrNull() == true) return false
-        val r = Rect().also(node::getBoundsInScreen)
-        return r.intersect(screenRect()) && !r.isEmpty
+        val r = nodeBounds(node)
+        return r.intersect(screenRect()) && r.intersect(windowAreaRect(node)) && !r.isEmpty
     }
 
     /**
@@ -1413,7 +2383,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         val page = linkPage(step.link)
         val host = step.linkHost
         val sameSiteCounts = host.isNotEmpty() && !host.contains("google.")
-        val scored = rootsFor(step.pkg).flatMap { root ->
+        val targetBounds = expectedBounds(step)
+        val scored = rootsFor(step.pkg, step.windowPreference).flatMap { root ->
             collect(root, limit = 5000) { targetUrl(it) != null }
         }.mapNotNull { node ->
             val url = targetUrl(node) ?: return@mapNotNull null
@@ -1425,7 +2396,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
         val best = scored.minOfOrNull { it.second } ?: return null
         return scored.filter { it.second == best }.map { it.first }.minByOrNull { node ->
-            var score = distance(node, step.bounds)
+            var score = distance(node, targetBounds)
             if (!onScreen(node)) score += 100_000
             if (step.text.isNotEmpty() && !textMatches(node, step.text) &&
                 collect(node, limit = 100) { textMatches(it, step.text) }.isEmpty()
@@ -1498,8 +2469,9 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
         // Everything fits on one screen: tell by where the item sits in the list.
         if (!canForward && !canBack) {
-            val l = Rect().also(list::getBoundsInScreen)
-            val r = Rect().also(item::getBoundsInScreen)
+            val tf = transformFor(runCatching { list.window }.getOrNull())
+            val l = nodeBounds(list, tf)
+            val r = nodeBounds(item, tf)
             return if (r.centerY() > l.centerY()) "end" else "start"
         }
         return ""
@@ -1524,11 +2496,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
      */
     private fun contextFor(node: AccessibilityNodeInfo, step: Step): String {
         if (!step.hasIdentity) return ""
-        val root = node.window?.root ?: return ""
-        val own = Rect().also(node::getBoundsInScreen)
-        val twins = lookAlikes(root, step, own)
+        val win = runCatching { node.window }.getOrNull()
+        val root = win?.root ?: return ""
+        val tf = transformFor(win)
+        val own = nodeBounds(node, tf)
+        val twins = lookAlikes(root, step, own, tf)
         if (twins.isEmpty()) return ""
-        val card = cardAround(node, twins) ?: return ""
+        val card = cardAround(node, twins, tf) ?: return ""
         val ownLabels = setOf(step.text.trim().lowercase(), step.desc.trim().lowercase())
         val texts = collect(card, limit = 300) { it.isVisibleToUser && ownText(it).isNotEmpty() }
             .map(::ownText)
@@ -1549,30 +2523,37 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
      * Centers of other elements that replay could mistake for this one: same words or same ID, somewhere else on
      * screen. The element's own parent and children overlap it, so they never count.
      */
-    private fun lookAlikes(root: AccessibilityNodeInfo, step: Step, own: Rect): List<PointF> {
-        val r = Rect()
+    private fun lookAlikes(
+        root: AccessibilityNodeInfo,
+        step: Step,
+        own: Rect,
+        transform: WindowTransform = transformFor(runCatching { root.window }.getOrNull()),
+    ): List<PointF> {
         return collect(root) { node ->
             val alike = sameElement(node, step) ||
                 (step.viewId.isNotEmpty() && node.viewIdResourceName == step.viewId)
-            alike && Rect().also(node::getBoundsInScreen).let { !Rect.intersects(it, own) && !it.isEmpty }
+            alike && nodeBounds(node, transform).let { !Rect.intersects(it, own) && !it.isEmpty }
         }.map { node ->
-            node.getBoundsInScreen(r)
+            val r = nodeBounds(node, transform)
             PointF(r.exactCenterX(), r.exactCenterY())
         }
     }
 
     /** The largest container around [node] that holds none of its look-alikes: the card it belongs to. */
-    private fun cardAround(node: AccessibilityNodeInfo, twins: List<PointF>): AccessibilityNodeInfo? {
-        val screen = screenRect()
-        val screenArea = screen.width().toLong() * screen.height()
+    private fun cardAround(
+        node: AccessibilityNodeInfo,
+        twins: List<PointF>,
+        transform: WindowTransform = transformFor(runCatching { node.window }.getOrNull()),
+    ): AccessibilityNodeInfo? {
+        val area = windowAreaRect(node)
+        val winArea = area.width().toLong() * area.height()
         var card: AccessibilityNodeInfo? = null
         var current: AccessibilityNodeInfo? = node
         var depth = 0
-        val r = Rect()
         while (current != null && depth < 10) {
-            current.getBoundsInScreen(r)
+            val r = nodeBounds(current, transform)
             if (twins.any { r.contains(it.x.toInt(), it.y.toInt()) }) break
-            if (r.width().toLong() * r.height() > screenArea * 0.6) break
+            if (r.width().toLong() * r.height() > winArea * 0.6) break
             card = current
             current = current.parent
             depth++
@@ -1586,18 +2567,19 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     /**
      * The nearest words around [node] that pass [match], looking outward one container at a time. It stops before a
-     * container grows past a quarter of the screen or takes in a look-alike, so a neighbouring card never counts.
+     * container grows past a quarter of its window or takes in a look-alike, so a neighbouring card never counts.
      */
     private fun labelNear(node: AccessibilityNodeInfo, step: Step, match: (String) -> Boolean): String? {
-        val root = node.window?.root ?: return null
-        val twins = lookAlikes(root, step, Rect().also(node::getBoundsInScreen))
-        val screen = screenRect()
-        val limit = screen.width().toLong() * screen.height() / 4
-        val r = Rect()
+        val win = runCatching { node.window }.getOrNull()
+        val root = win?.root ?: return null
+        val tf = transformFor(win)
+        val twins = lookAlikes(root, step, nodeBounds(node, tf), tf)
+        val area = windowAreaRect(node)
+        val limit = area.width().toLong() * area.height() / 4
         var current: AccessibilityNodeInfo? = node
         var depth = 0
         while (current != null && depth < 8) {
-            current.getBoundsInScreen(r)
+            val r = nodeBounds(current, tf)
             if (depth > 0 && (twins.any { r.contains(it.x.toInt(), it.y.toInt()) } || r.width().toLong() * r.height() > limit)) break
             collect(current, limit = 300) { match(ownText(it)) }.firstOrNull()?.let { return ownText(it) }
             current = current.parent
@@ -1608,9 +2590,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     /** True when [node] sits in the card that shows the step's context label. */
     private fun inContext(node: AccessibilityNodeInfo, step: Step): Boolean {
-        val root = node.window?.root ?: return false
-        val own = Rect().also(node::getBoundsInScreen)
-        val card = cardAround(node, lookAlikes(root, step, own)) ?: return false
+        val win = runCatching { node.window }.getOrNull()
+        val root = win?.root ?: return false
+        val tf = transformFor(win)
+        val own = nodeBounds(node, tf)
+        val card = cardAround(node, lookAlikes(root, step, own, tf), tf) ?: return false
         return collect(card, limit = 300) { textMatches(it, step.context) }.isNotEmpty()
     }
 
@@ -1690,7 +2674,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         val described = describe(StepType.SET_TEXT, pkg, event)
         val step = described.copy(text = "", input = textWithPastes(described, event, value))
         val last = recorded.lastOrNull()
-        val sameBox = last != null && last.type == StepType.SET_TEXT && last.pkg == step.pkg && last.viewId == step.viewId
+        val sameBox = last != null && last.type == StepType.SET_TEXT && last.pkg == step.pkg &&
+            last.viewId == step.viewId && last.inPopup == step.inPopup
         if (sameBox && value.isEmpty() && last!!.input.length >= 2) {
             // The whole message vanished at once: the keyboard's Send/Enter key submitted it (chat apps). A box that
             // shrinks back to one line moves, so the position isn't compared here.
@@ -1721,7 +2706,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
      * clipboard holds when it runs (what it copied itself) instead of typing the words pasted while recording.
      */
     private fun textWithPastes(step: Step, event: AccessibilityEvent, value: String): String {
-        val key = "${step.pkg}|${step.viewId}|" + if (step.viewId.isEmpty()) step.nodePath else ""
+        val key = "${step.pkg}|${step.inPopup}|${step.viewId}|" + if (step.viewId.isEmpty()) step.nodePath else ""
         val box = boxTexts.getOrPut(key) { BoxText(event.beforeText?.toString().orEmpty()) }
         val before = box.text
         textEdit(before, value, event)?.let { edit ->
@@ -1814,7 +2799,12 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     private fun recordScroll(pkg: String, event: AccessibilityEvent) {
         // Home screen pages and widgets depend on the launcher layout; apps are opened directly instead.
-        if (currentPkg.isEmpty() || currentPkg in launcherPkgs) return
+        // Checking pkg directly lets scrolls inside a pop-up window over the Home screen still be recorded.
+        if (pkg in launcherPkgs) return
+        if (pkg !in ignoredPkgs) {
+            currentPkg = pkg
+            visibleAppPkgs += pkg
+        }
         val now = SystemClock.uptimeMillis()
         if (now < ignoreScrollUntil) return
         if (now - lastWindowChangeTime < 500L) return
@@ -1945,15 +2935,26 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         mode = Mode.IDLE
     }
 
-    private fun rootsFor(pkg: String): List<AccessibilityNodeInfo> {
-        val roots = windows.mapNotNull { it.root }.filter { root ->
-            val rootPkg = root.packageName?.toString().orEmpty()
-            rootPkg != packageName && (pkg == rootPkg || rootPkg !in ignoredPkgs)
+    private fun rootsFor(pkg: String, preferPopup: Boolean? = null): List<AccessibilityNodeInfo> {
+        val all = allWindows()
+        val matchingWindows = all
+            .filter { w ->
+                val rootPkg = w.root?.packageName?.toString().orEmpty()
+                rootPkg.isNotEmpty() && rootPkg != packageName &&
+                    (if (pkg.isEmpty()) rootPkg !in ignoredPkgs else rootPkg == pkg)
+            }
+            .sortedWith(
+                compareByDescending<AccessibilityWindowInfo> { w ->
+                    if (preferPopup == null) 0 else if (isPopupWindow(w, all) == preferPopup) 1 else 0
+                }.thenByDescending { it.layer },
+            )
+        val roots = matchingWindows.mapNotNull { it.root }
+        if (pkg.isEmpty()) {
+            return roots.ifEmpty {
+                listOfNotNull(rootInActiveWindow?.takeIf { it.packageName?.toString() !in ignoredPkgs })
+            }
         }
-        if (pkg.isEmpty()) return roots.ifEmpty {
-            listOfNotNull(rootInActiveWindow?.takeIf { it.packageName?.toString() !in ignoredPkgs })
-        }
-        return roots.filter { it.packageName?.toString() == pkg }
+        return roots
     }
 
     /**
@@ -1961,12 +2962,12 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
      * Replay's own bar and tap rings are left out, so only a change in the app itself alters it.
      */
     private fun screenSignature(pkg: String): Int {
-        var hash = windows.filter { it.root?.packageName?.toString() != packageName }.map { it.id }.sorted().hashCode()
-        val r = Rect()
+        var hash = allWindows().filter { it.root?.packageName?.toString() != packageName }.map { it.id }.sorted().hashCode()
         rootsFor(pkg).forEach { root ->
+            val tf = transformFor(runCatching { root.window }.getOrNull())
             collect(root, limit = 800) { n ->
                 if (n.isVisibleToUser) {
-                    n.getBoundsInScreen(r)
+                    val r = nodeBounds(n, tf)
                     hash = 31 * hash + (n.text?.toString()?.hashCode() ?: 0)
                     hash = 31 * hash + (n.contentDescription?.toString()?.hashCode() ?: 0)
                     hash = 31 * hash + r.hashCode()
@@ -2033,7 +3034,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     private fun distance(node: AccessibilityNodeInfo, target: Rect): Double {
         if (target.isEmpty) return 0.0
-        val r = Rect().also { node.getBoundsInScreen(it) }
+        val r = nodeBounds(node)
         return hypot((r.exactCenterX() - target.exactCenterX()).toDouble(), (r.exactCenterY() - target.exactCenterY()).toDouble())
     }
 
@@ -2052,43 +3053,47 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             else -> return null
         }
         val screen = screenRect()
-        // Only a different screen width means a different resolution. A height that differs on its own comes from how
-        // the navigation bar was counted, and stretching every tap by it would move them all.
-        val rescale = step.screenW > 0 && step.screenW != screen.width()
-        val scaledX = if (rescale) rawX * screen.width() / step.screenW.toFloat() else rawX
-        val scaledY = if (rescale && step.screenH > 0) rawY * screen.height() / step.screenH.toFloat() else rawY
-        return PointF(
-            scaledX.coerceIn(1f, (screen.width() - 1f).coerceAtLeast(1f)),
-            scaledY.coerceIn(1f, (screen.height() - 1f).coerceAtLeast(1f)),
-        )
+        // If this tap belonged to a pop-up or split window (or its window chrome), map it onto that window's current
+        // screen position & scale so moving or resizing the pop-up bigger/smaller keeps every tap accurate.
+        val targetPkg = step.winPkg.ifEmpty { step.pkg }
+        if (!step.winBounds.isEmpty && targetPkg.isNotEmpty() && targetPkg !in OEM_CHROME_PKGS) {
+            val curWin = liveWindowFor(targetPkg, step.windowPreference)
+            val curRect = curWin?.let { Rect().also(it::getBoundsInScreen) }
+            if (curRect != null && !curRect.isEmpty) {
+                val isChrome = step.pkg in OEM_CHROME_PKGS
+                val mapped = mapPointBetweenWindows(rawX, rawY, step.winBounds, curRect, edgeAnchored = isChrome)
+                return clampToScreen(mapped, screen)
+            }
+        }
+        return scalePointToScreen(rawX, rawY, step.screenW, step.screenH)
     }
 
     /**
      * Resolves where to tap inside a matched node. When exact finger coordinates were recorded inside
      * the element's bounds, preserves the same relative spot inside the element so both the same item
-     * and the same place on it are tapped even if the layout shifted slightly.
+     * and the same place on it are tapped even if the pop-up moved or scaled bigger/smaller.
      */
     private fun resolveTapPoint(step: Step, node: AccessibilityNodeInfo): PointF? {
-        val full = Rect().also { node.getBoundsInScreen(it) }
+        val full = nodeBounds(node)
         val visible = Rect(full)
-        if (!visible.intersect(screenRect()) || visible.isEmpty) return null
+        if (!visible.intersect(screenRect()) || !visible.intersect(windowAreaRect(node)) || visible.isEmpty) return null
         val inX = { v: Float -> v.coerceIn(visible.left + 2f, (visible.right - 2f).coerceAtLeast(visible.left + 2f)) }
         val inY = { v: Float -> v.coerceIn(visible.top + 2f, (visible.bottom - 2f).coerceAtLeast(visible.top + 2f)) }
         val recorded = recordedTapPoint(step)
         if (!step.hasTapPoint || recorded == null) return PointF(visible.exactCenterX(), visible.exactCenterY())
         val b = step.bounds
         val positionOnly = b.width() <= 4 || b.height() <= 4
-        // Recorded by position only, or the same element still in the same place: the exact pixel that was touched.
+        // Recorded by position only, or the same element still in the same place: the exact pixel (window-mapped).
         if (positionOnly || full == b) return PointF(inX(recorded.x), inY(recorded.y))
-        // The element moved or changed size: the same relative spot on it.
+        // The element moved or changed size (e.g. pop-up scaled big or small): the same relative spot on it.
         val relX = ((step.tapX - b.left) / b.width().toFloat()).coerceIn(0f, 1f)
         val relY = ((step.tapY - b.top) / b.height().toFloat()).coerceIn(0f, 1f)
         return PointF(inX(full.left + full.width() * relX), inY(full.top + full.height() * relY))
     }
 
     private fun distanceToStep(node: AccessibilityNodeInfo, step: Step): Double {
-        val target = recordedTapPoint(step) ?: return distance(node, step.bounds)
-        val point = resolveTapPoint(step, node) ?: return distance(node, step.bounds)
+        val target = recordedTapPoint(step) ?: return distance(node, expectedBounds(step))
+        val point = resolveTapPoint(step, node) ?: return distance(node, expectedBounds(step))
         return hypot((point.x - target.x).toDouble(), (point.y - target.y).toDouble())
     }
 
@@ -2117,7 +3122,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
      * of tapping whatever is closest; without it, the nearest partial match is accepted as a last resort.
      */
     private fun findTarget(step: Step, strict: Boolean = true): AccessibilityNodeInfo? {
-        val roots = rootsFor(step.pkg)
+        val roots = rootsFor(step.pkg, step.windowPreference)
         if (roots.isEmpty()) return null
         if (!step.hasIdentity && (step.bounds.width() <= 4 || step.bounds.height() <= 4)) {
             // Recorded by position only: the exact spot is what matters, never the nearest button's center.
@@ -2137,14 +3142,15 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             roots.forEach { root -> candidates += collect(root) { nodeMatchesLabel(it, step.desc) } }
         }
         val screen = screenRect()
+        val expBounds = expectedBounds(step)
         if (candidates.isEmpty() && (!strict || !step.hasIdentity) && step.nodePath.isNotEmpty()) {
             val maxShift = maxOf(screen.width(), screen.height()) * 0.25
-            val recordedArea = step.bounds.width().toLong() * step.bounds.height()
+            val recordedArea = expBounds.width().toLong() * expBounds.height()
             roots.forEach { root ->
                 nodeAtPath(root, step.nodePath)?.takeIf { node ->
                     if (!node.isVisibleToUser) return@takeIf false
                     if (step.className.isNotEmpty() && node.className?.toString() != step.className) return@takeIf false
-                    val nodeRect = Rect().also(node::getBoundsInScreen)
+                    val nodeRect = nodeBounds(node)
                     val nodeArea = nodeRect.width().toLong() * nodeRect.height()
                     if (recordedArea > 0L && nodeArea > recordedArea * 6L) return@takeIf false
                     recordedTapPoint(step) == null || distanceToStep(node, step) <= maxShift
@@ -2154,11 +3160,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         if (candidates.isEmpty() && !step.hasIdentity) {
             val point = recordedTapPoint(step)
             if (point != null) {
-                val r = Rect()
                 roots.forEach { root ->
+                    val tf = transformFor(runCatching { root.window }.getOrNull())
                     candidates += collect(root, limit = 1500) { node ->
                         if (!node.isVisibleToUser || !node.isClickable) return@collect false
-                        node.getBoundsInScreen(r)
+                        val r = nodeBounds(node, tf)
                         // Only what lies under the spot: a small button merely nearby is a different control.
                         !r.isEmpty && r.contains(point.x.toInt(), point.y.toInt())
                     }
@@ -2167,7 +3173,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
         val matching = candidates
             .filter { node ->
-                node.isVisibleToUser && Rect().also(node::getBoundsInScreen).intersect(screen) &&
+                node.isVisibleToUser &&
+                    nodeBounds(node).let { it.intersect(screen) && it.intersect(windowAreaRect(node)) && !it.isEmpty } &&
                     (!strict || !step.hasIdentity || sameElement(node, step))
             }
             // Identical buttons on several cards: only the one on the recorded card will do, never a look-alike.
@@ -2180,12 +3187,17 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         if (matching.isEmpty()) return null
         if (step.created.isNotEmpty() && step.edge.isNotEmpty()) {
             // Older items can share the new one's name; the new one is the one closest to where new items appear.
-            val r = Rect()
-            return (if (step.edge == "end") matching.maxByOrNull { it.getBoundsInScreen(r); r.bottom }
-            else matching.minByOrNull { it.getBoundsInScreen(r); r.top })?.let { anchorFor(it, step) }
+            return (if (step.edge == "end") matching.maxByOrNull { nodeBounds(it).bottom }
+            else matching.minByOrNull { nodeBounds(it).top })?.let { anchorFor(it, step) }
         }
+        val preferPopup = step.windowPreference
+        val allWins = if (preferPopup != null) allWindows() else emptyList()
         val best = matching.minByOrNull { node ->
             var score = distanceToStep(anchorFor(node, step), step)
+            if (preferPopup != null) {
+                val nWin = runCatching { node.window }.getOrNull()
+                if (nWin != null && isPopupWindow(nWin, allWins) != preferPopup) score += 4000.0
+            }
             if (step.viewId.isNotEmpty() && node.viewIdResourceName != step.viewId) score += 1500.0
             if (step.text.isNotEmpty() && !textMatches(node, step.text)) score += 6000.0
             if (step.desc.isNotEmpty() && !nodeMatchesLabel(node, step.desc)) score += 3000.0
@@ -2214,8 +3226,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         if (wanted.isEmpty()) return false
         val x = point.x.toInt()
         val y = point.y.toInt()
-        val root = topWindowAt(x, y)?.root ?: return false
-        val pressed = touchTargetIn(root, x, y)?.takeIf { !coversHalfScreen(it) } ?: return false
+        val win = topWindowAt(x, y) ?: return false
+        val root = win.root ?: return false
+        val tf = transformFor(win)
+        val pressed = touchTargetIn(root, x, y, tf)?.takeIf { !coversHalfWindow(it, tf) } ?: return false
         val words = collect(pressed, limit = 200) { it.isVisibleToUser }
             .flatMap(::labels)
             .filter { it.length >= 2 }
@@ -2227,17 +3241,18 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     private fun mentionsSearch(value: String?) = value?.contains("search", ignoreCase = true) == true
 
-    /** A search bar near the top of the screen. A "Search" tab in the bottom navigation is a normal tap. */
+    /** A search bar near the top of its window. A "Search" tab in the bottom navigation is a normal tap. */
     private fun isSearchStep(step: Step): Boolean {
-        if (step.link.isNotEmpty()) return false
-        val inBottomNav = !step.bounds.isEmpty && step.bounds.top > screenRect().height() * 0.8f
+        if (step.link.isNotEmpty() || step.pkg in OEM_CHROME_PKGS) return false
+        val winArea = if (!step.winBounds.isEmpty) step.winBounds else screenRect()
+        val inBottomNav = !step.bounds.isEmpty && step.bounds.top > winArea.top + winArea.height() * 0.8f
         if (inBottomNav) return false
         return mentionsSearch(step.text) || mentionsSearch(step.desc) ||
             mentionsSearch(step.viewId.substringAfter(":id/")) ||
             step.className.contains("SearchView") || step.className.contains("EditText")
     }
 
-    private fun keyboardShowing() = windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+    private fun keyboardShowing() = allWindows().any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
 
     /** True when pressing Enter did something: the box went away, was cleared or changed, or the keyboard closed. */
     private fun submitted(box: AccessibilityNodeInfo, before: String?, keyboardBefore: Boolean): Boolean {
@@ -2251,7 +3266,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
      * key of the bottom row, which is where every common keyboard puts it.
      */
     private fun keyboardEnterPoint(): PointF? {
-        val ime = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } ?: return null
+        val ime = allWindows().firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } ?: return null
         val area = Rect().also(ime::getBoundsInScreen)
         if (area.isEmpty) return null
         val r = Rect()
@@ -2282,7 +3297,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
         // Keyboards drawn as one picture: estimate the spot, leaving out the navigation bar under the keys.
         var bottom = area.bottom
-        windows.filter { it.type == AccessibilityWindowInfo.TYPE_SYSTEM }.forEach { w ->
+        allWindows().filter { it.type == AccessibilityWindowInfo.TYPE_SYSTEM }.forEach { w ->
             w.getBoundsInScreen(r)
             if (r.top > area.centerY() && r.top < bottom && r.width() > area.width() / 2) bottom = r.top
         }
@@ -2299,7 +3314,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     /** How much a node and a screen area overlap: 1 for the same spot, 0 for no overlap. */
     private fun overlap(node: AccessibilityNodeInfo, area: Rect): Float {
         if (area.isEmpty) return 0f
-        val r = Rect().also { node.getBoundsInScreen(it) }
+        val r = nodeBounds(node)
         val shared = Rect()
         if (!shared.setIntersect(r, area)) return 0f
         val sharedArea = shared.width().toFloat() * shared.height()
@@ -2324,17 +3339,17 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
     }
 
-    /** The search bar on the current screen, preferring the top of the screen over a bottom "Search" tab. */
-    private fun findSearchBar(pkg: String): AccessibilityNodeInfo? {
-        val screenHeight = screenRect().height()
-        return rootsFor(pkg).flatMap { root ->
+    /** The search bar on the current window, preferring the top of that window over a bottom "Search" tab. */
+    private fun findSearchBar(pkg: String, preferPopup: Boolean? = null): AccessibilityNodeInfo? {
+        return rootsFor(pkg, preferPopup).flatMap { root ->
             collect(root) { node ->
                 node.isVisibleToUser && (labels(node).any(::mentionsSearch) ||
                     mentionsSearch(node.viewIdResourceName?.substringAfter(":id/")))
             }
         }.minByOrNull { node ->
-            val r = Rect().also(node::getBoundsInScreen)
-            if (r.top > screenHeight * 0.75f) Int.MAX_VALUE else r.top
+            val area = windowAreaRect(node)
+            val r = nodeBounds(node)
+            if (r.top > area.top + area.height() * 0.75f) Int.MAX_VALUE else r.top - area.top
         }
     }
 
@@ -2373,10 +3388,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     }
 
     private fun findEditable(step: Step): AccessibilityNodeInfo? {
-        val roots = rootsFor(step.pkg)
+        val roots = rootsFor(step.pkg, step.windowPreference)
         if (roots.isEmpty()) return null
         val editables = roots.flatMap { root -> collect(root) { it.isEditable && it.isVisibleToUser } }
         if (editables.isEmpty()) return null
+        val targetBounds = expectedBounds(step)
 
         val focused = roots.firstNotNullOfOrNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
             ?.takeIf { it.isEditable && it.isVisibleToUser }
@@ -2386,16 +3402,16 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             if (byId.isNotEmpty()) {
                 if (step.desc.isNotEmpty()) {
                     byId.filter { editableMatchesDesc(it, step.desc) }
-                        .minByOrNull { distance(it, step.bounds) }
+                        .minByOrNull { distance(it, targetBounds) }
                         ?.let { return it }
                 }
-                return byId.minByOrNull { distance(it, step.bounds) }
+                return byId.minByOrNull { distance(it, targetBounds) }
             }
         }
 
         if (step.desc.isNotEmpty()) {
             editables.filter { editableMatchesDesc(it, step.desc) }
-                .minByOrNull { distance(it, step.bounds) }
+                .minByOrNull { distance(it, targetBounds) }
                 ?.let { return it }
             // Don't type into an obviously different text box (e.g. "Find a profile" instead of "Search or enter address").
             val hasUnlabeledCandidate = editables.any { editableHint(it).isEmpty() }
@@ -2403,11 +3419,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
 
         if (focused != null) return focused
-        return editables.minByOrNull { distance(it, step.bounds) }
+        return editables.minByOrNull { distance(it, targetBounds) }
     }
 
-    private fun scrollables(pkg: String): List<AccessibilityNodeInfo> =
-        rootsFor(pkg).flatMap { root -> collect(root) { it.isScrollable && it.isVisibleToUser } }
+    private fun scrollables(pkg: String, preferPopup: Boolean? = null): List<AccessibilityNodeInfo> =
+        rootsFor(pkg, preferPopup).flatMap { root -> collect(root) { it.isScrollable && it.isVisibleToUser } }
 
     /** True for a node on a web page: Chrome and Android WebViews put the page under an "android.webkit.WebView". */
     private fun isWebContent(node: AccessibilityNodeInfo): Boolean {
@@ -2422,28 +3438,34 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     }
 
     /**
-     * The list a recorded scroll moved. A list with a different ID, or one in a different part of the screen,
+     * The list a recorded scroll moved. A list with a different ID, or one in a different part of its window,
      * belongs to another screen, and scrolling it would do the wrong thing.
      */
     private fun findScrollable(step: Step): AccessibilityNodeInfo? {
-        val all = scrollables(step.pkg)
+        val all = scrollables(step.pkg, step.windowPreference)
+        val targetBounds = expectedBounds(step)
         if (step.viewId.isNotEmpty()) {
             all.filter { it.viewIdResourceName == step.viewId }
-                .minByOrNull { distance(it, step.bounds) }
+                .minByOrNull { distance(it, targetBounds) }
                 ?.let { return it }
         }
         return all
             .filter { step.viewId.isEmpty() || it.viewIdResourceName.isNullOrEmpty() }
-            .filter { step.bounds.isEmpty || overlap(it, step.bounds) >= 0.3f }
-            .minByOrNull { distance(it, step.bounds) }
+            .filter { targetBounds.isEmpty || overlap(it, targetBounds) >= 0.3f }
+            .minByOrNull { distance(it, targetBounds) }
     }
 
     private fun gesture(
         stroke: GestureDescription.StrokeDescription,
+        displayId: Int = Display.DEFAULT_DISPLAY,
         onSend: () -> Unit = {},
         done: (Boolean) -> Unit,
     ) {
-        val description = GestureDescription.Builder().addStroke(stroke).build()
+        val builder = GestureDescription.Builder().addStroke(stroke)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && displayId != Display.DEFAULT_DISPLAY) {
+            builder.setDisplayId(displayId)
+        }
+        val description = builder.build()
         // Injected touches hit our floating bar and touch layer like real fingers do, so they are made see-through
         // first. Android applies that a moment later, and a touch sent sooner lands back on them, so it waits until
         // they have been see-through long enough. The full-screen layer used while recording needs the longer wait.
@@ -2479,8 +3501,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     }
 
     private fun tapPoint(node: AccessibilityNodeInfo): PointF? {
-        val r = Rect().also { node.getBoundsInScreen(it) }
-        if (!r.intersect(screenRect()) || r.isEmpty) return null
+        val r = nodeBounds(node)
+        if (!r.intersect(screenRect()) || !r.intersect(windowAreaRect(node)) || r.isEmpty) return null
         return PointF(r.exactCenterX(), r.exactCenterY())
     }
 
@@ -2501,13 +3523,34 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         else -> TAP_MS
     }
 
-    private fun tap(x: Float, y: Float, long: Boolean, holdMs: Long = 0L, done: (Boolean) -> Unit) {
-        gesture(GestureDescription.StrokeDescription(tapPath(x, y), 0, tapDuration(long, holdMs)), done = done)
+    private fun tap(
+        x: Float,
+        y: Float,
+        long: Boolean,
+        holdMs: Long = 0L,
+        displayId: Int = Display.DEFAULT_DISPLAY,
+        done: (Boolean) -> Unit,
+    ) {
+        gesture(
+            GestureDescription.StrokeDescription(tapPath(x, y), 0, tapDuration(long, holdMs)),
+            displayId = displayId,
+            done = done,
+        )
     }
 
     private fun swipe(step: Step, done: (Boolean) -> Unit) {
-        val metrics = resources.displayMetrics
-        val area = if (step.bounds.isEmpty) Rect(0, 0, metrics.widthPixels, metrics.heightPixels) else step.bounds
+        val curWin = liveWindowFor(step.winPkg.ifEmpty { step.pkg }, step.windowPreference)
+        val liveRect = curWin?.let { Rect().also(it::getBoundsInScreen) }?.takeIf { !it.isEmpty }
+        val exp = expectedBounds(step)
+        val screen = screenRect()
+        val area = when {
+            !exp.isEmpty -> Rect(exp).apply {
+                if (liveRect != null) intersect(liveRect)
+                intersect(screen)
+            }.takeIf { !it.isEmpty } ?: liveRect ?: screen
+            liveRect != null -> liveRect
+            else -> screen
+        }
         val horizontal = step.className.contains("Horizontal") || step.className.contains("Pager")
         val path = Path()
         if (horizontal) {
@@ -2521,7 +3564,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             val to = area.top + area.height() * if (step.forward) 0.25f else 0.75f
             path.moveTo(x, from); path.lineTo(x, to)
         }
-        gesture(GestureDescription.StrokeDescription(path, 0, 350L), done = done)
+        gesture(GestureDescription.StrokeDescription(path, 0, 350L), displayId = windowDisplayId(curWin), done = done)
     }
 
     private inner class Player(private val macro: Macro) {
@@ -2582,8 +3625,20 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
         private fun beginRound() {
             index = 0
-            performGlobalAction(GLOBAL_ACTION_HOME)
-            later(paced(900, 400)) { next() }
+            if (willGoHomeOnStart(macro)) {
+                performGlobalAction(GLOBAL_ACTION_HOME)
+                later(paced(900, 400)) { next() }
+            } else {
+                // Keep existing pop-up and main-screen windows intact without pressing Home.
+                later(paced(450, 250)) {
+                    if (activeAppPackage() == packageName) {
+                        performGlobalAction(GLOBAL_ACTION_BACK)
+                        later(paced(450, 250)) { next() }
+                    } else {
+                        next()
+                    }
+                }
+            }
         }
 
         private fun next() {
@@ -2695,10 +3750,170 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 StepType.SET_TEXT -> type(step, deadline)
                 StepType.ENTER -> enter(step, deadline)
                 StepType.SCROLL -> scroll(step, deadline)
+                StepType.DRAG -> drag(step, deadline)
                 StepType.COPY -> copy(step, deadline)
                 StepType.PASTE -> paste(step, deadline)
                 StepType.OPEN_URL -> openLink(step, deadline)
             }
+        }
+
+        /**
+         * Replays a pop-up window move, resize/scaling (bigger or smaller), maximize/minimize/close drag, or
+         * edge/sidebar swipe. Maps the grab point onto the pop-up's current bounds so it works even if the window
+         * started at a slightly different position or scale, and retries once if a window move/resize didn't budge.
+         */
+        private fun drag(step: Step, deadline: Long, retried: Boolean = false) {
+            if (!step.hasTapPoint || !step.hasDragEnd) {
+                advance(false)
+                return
+            }
+            val targetPkg = step.winPkg.ifEmpty { step.pkg }.takeIf { it.isNotEmpty() && it !in OEM_CHROME_PKGS }
+            val needsLiveWindow = !step.winBounds.isEmpty && targetPkg != null && step.inPopup
+            val curWinInfo = if (targetPkg != null) liveWindowFor(targetPkg, step.windowPreference) else null
+            if (needsLiveWindow && curWinInfo == null && now() < deadline - FIND_TIMEOUT_MS + 3500) {
+                later(pollMs()) { drag(step, deadline, retried) }
+                return
+            }
+            val curWin = curWinInfo?.let { Rect().also(it::getBoundsInScreen) }?.takeIf { !it.isEmpty }
+            val screen = screenRect()
+            val scaledTargetWin = if (!step.targetWinBounds.isEmpty) {
+                scaleRectToScreen(step.targetWinBounds, step.screenW, step.screenH)
+            } else {
+                Rect()
+            }
+            // Already at the recorded pop-up size & spot (within 24dp on every side): skip redundant resize/move.
+            if (!retried && curWin != null && !scaledTargetWin.isEmpty) {
+                val tol = dp(24)
+                val alreadyMatches = abs(curWin.left - scaledTargetWin.left) <= tol &&
+                    abs(curWin.top - scaledTargetWin.top) <= tol &&
+                    abs(curWin.right - scaledTargetWin.right) <= tol &&
+                    abs(curWin.bottom - scaledTargetWin.bottom) <= tol
+                if (alreadyMatches) {
+                    advance(true)
+                    return
+                }
+            }
+
+            val rawStart = scalePointToScreen(step.tapX, step.tapY, step.screenW, step.screenH)
+            val rawEnd = scalePointToScreen(step.endX, step.endY, step.screenW, step.screenH)
+            val startPt = if (curWin != null && !step.winBounds.isEmpty) {
+                mapPointBetweenWindows(step.tapX, step.tapY, step.winBounds, curWin, edgeAnchored = true)
+            } else {
+                rawStart
+            }
+            val endPt = computeDragEnd(step, curWin, scaledTargetWin, startPt, rawStart, rawEnd, screen)
+            val adjustedStart = if (retried && curWin != null) {
+                nudgeTowardBorder(startPt, curWin, dp(6).toFloat())
+            } else {
+                startPt
+            }
+
+            val clampedStart = clampToScreen(adjustedStart, screen)
+            val clampedEnd = clampToScreen(endPt, screen)
+            val path = buildDragPath(step, clampedStart, clampedEnd, rawStart, rawEnd, screen)
+            // Keep window drags smooth even at high replay speed so OEM window managers don't treat them as flings.
+            val duration = (if (retried) maxOf(step.holdMs, 550L) else step.holdMs).coerceIn(250L, 4500L)
+            val displayId = windowDisplayId(curWinInfo)
+
+            bar.showTapIndicator(clampedStart.x, clampedStart.y, R.color.primary)
+            gesture(GestureDescription.StrokeDescription(path, 0, duration), displayId = displayId) { ok ->
+                later(DRAG_SETTLE_MS) {
+                    if (!retried && curWin != null && !scaledTargetWin.isEmpty && targetPkg != null) {
+                        val afterInfo = liveWindowFor(targetPkg, preferPopup = null)
+                        val afterWin = afterInfo?.let { Rect().also(it::getBoundsInScreen) }
+                        val tol = dp(16)
+                        val changed = afterWin == null ||
+                            abs(afterWin.left - curWin.left) > tol ||
+                            abs(afterWin.top - curWin.top) > tol ||
+                            abs(afterWin.right - curWin.right) > tol ||
+                            abs(afterWin.bottom - curWin.bottom) > tol
+                        if (!changed) {
+                            drag(step, deadline, retried = true)
+                            return@later
+                        }
+                    }
+                    advance(ok)
+                }
+            }
+        }
+
+        private fun computeDragEnd(
+            step: Step,
+            curWin: Rect?,
+            scaledTargetWin: Rect,
+            startPt: PointF,
+            rawStart: PointF,
+            rawEnd: PointF,
+            screen: Rect,
+        ): PointF {
+            if (curWin != null && !step.winBounds.isEmpty && !scaledTargetWin.isEmpty && !isFullScreenRect(scaledTargetWin, screen)) {
+                val sizeTol = dp(20)
+                val isMoveOnly = abs(step.targetWinBounds.width() - step.winBounds.width()) < sizeTol &&
+                    abs(step.targetWinBounds.height() - step.winBounds.height()) < sizeTol
+                if (isMoveOnly) {
+                    val dx = scaledTargetWin.exactCenterX() - curWin.exactCenterX()
+                    val dy = scaledTargetWin.exactCenterY() - curWin.exactCenterY()
+                    return PointF(startPt.x + dx, startPt.y + dy)
+                }
+                return mapPointBetweenWindows(step.tapX, step.tapY, step.winBounds, scaledTargetWin, edgeAnchored = true)
+            }
+            return rawEnd
+        }
+
+        private fun nudgeTowardBorder(pt: PointF, win: Rect, amount: Float): PointF {
+            val dLeft = abs(pt.x - win.left)
+            val dRight = abs(pt.x - win.right)
+            val dTop = abs(pt.y - win.top)
+            val dBottom = abs(pt.y - win.bottom)
+            var nx = pt.x
+            var ny = pt.y
+            val threshold = dp(40).toFloat()
+            if (dLeft < threshold && dLeft <= dRight) nx = if (pt.x < win.left) pt.x + amount else pt.x - amount
+            else if (dRight < threshold) nx = if (pt.x > win.right) pt.x - amount else pt.x + amount
+            if (dTop < threshold && dTop <= dBottom) ny = if (pt.y < win.top) pt.y + amount else pt.y - amount
+            else if (dBottom < threshold) ny = if (pt.y > win.bottom) pt.y - amount else pt.y + amount
+            return PointF(nx, ny)
+        }
+
+        private fun buildDragPath(
+            step: Step,
+            start: PointF,
+            end: PointF,
+            rawStart: PointF,
+            rawEnd: PointF,
+            screen: Rect,
+        ): Path {
+            val decoded = decodePath(step.pathPoints)
+            val path = Path()
+            if (decoded.size >= 3) {
+                val rawDx = rawEnd.x - rawStart.x
+                val rawDy = rawEnd.y - rawStart.y
+                val newDx = end.x - start.x
+                val newDy = end.y - start.y
+                val scaled = decoded.map { scalePointToScreen(it.x, it.y, step.screenW, step.screenH) }
+                path.moveTo(start.x, start.y)
+                for (i in 1 until scaled.lastIndex) {
+                    val t = i.toFloat() / scaled.lastIndex.toFloat()
+                    val p = scaled[i]
+                    val mappedX = if (abs(rawDx) > 20f) {
+                        start.x + (p.x - rawStart.x) * (newDx / rawDx)
+                    } else {
+                        start.x + newDx * t + (p.x - rawStart.x)
+                    }
+                    val mappedY = if (abs(rawDy) > 20f) {
+                        start.y + (p.y - rawStart.y) * (newDy / rawDy)
+                    } else {
+                        start.y + newDy * t + (p.y - rawStart.y)
+                    }
+                    val c = clampToScreen(PointF(mappedX, mappedY), screen)
+                    path.lineTo(c.x, c.y)
+                }
+                path.lineTo(end.x, end.y)
+            } else {
+                path.moveTo(start.x, start.y)
+                path.lineTo(end.x, end.y)
+            }
+            return path
         }
 
         private fun openLink(step: Step, deadline: Long) {
@@ -2709,10 +3924,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             val view = Intent(Intent.ACTION_VIEW, Uri.parse(step.input))
                 .addCategory(Intent.CATEGORY_BROWSABLE)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val opts = popupLaunchOptions(step)
             when {
-                runCatching { startActivity(Intent(view).setPackage(step.pkg)) }.isSuccess ->
+                runCatching { startActivity(Intent(view).setPackage(step.pkg), opts) }.isSuccess ->
                     waitForApp(step.pkg, deadline)
-                runCatching { startActivity(view) }.isSuccess -> later(1500) { advance(true) }
+                runCatching { startActivity(view, opts) }.isSuccess -> later(1500) { advance(true) }
                 else -> advance(false)
             }
         }
@@ -2761,15 +3977,15 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
          * now sits at that spot of the page.
          */
         private fun findCopySource(step: Step): AccessibilityNodeInfo? {
-            val roots = rootsFor(step.pkg)
+            val roots = rootsFor(step.pkg, step.windowPreference)
             if (roots.isEmpty()) return null
-            val r = Rect()
+            val targetBounds = expectedBounds(step)
             val usable = { n: AccessibilityNodeInfo ->
-                n.isVisibleToUser && copyText(n).isNotEmpty() && !coversHalfScreen(n) &&
-                    run { n.getBoundsInScreen(r); !r.isEmpty }
+                n.isVisibleToUser && copyText(n).isNotEmpty() && !coversHalfWindow(n) &&
+                    !nodeBounds(n).isEmpty
             }
             val nearest = { nodes: List<AccessibilityNodeInfo> ->
-                nodes.minByOrNull { if (step.bounds.isEmpty) 0.0 else distance(it, step.bounds) }
+                nodes.minByOrNull { if (targetBounds.isEmpty) 0.0 else distance(it, targetBounds) }
             }
             val anchored = { n: AccessibilityNodeInfo -> step.context.isEmpty() || hasAnchorNear(n, step.context) }
             val sameKind = { n: AccessibilityNodeInfo ->
@@ -2778,7 +3994,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             // Recorded before fixed labels were saved: the spot must still be the same element, not a neighbour.
             val sameSpot = { n: AccessibilityNodeInfo ->
                 if (step.context.isNotEmpty()) sameKind(n) && hasAnchorNear(n, step.context)
-                else !step.bounds.isEmpty && overlap(n, step.bounds) >= 0.5f
+                else !targetBounds.isEmpty && overlap(n, targetBounds) >= 0.5f
             }
 
             // 1. The same words are still there (a value that didn't change this time).
@@ -2803,9 +4019,9 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 }?.let { return it }
             }
             // 4. The words at the recorded spot, under the same conditions.
-            if (step.bounds.isEmpty) return null
-            val x = step.bounds.centerX()
-            val y = step.bounds.centerY()
+            if (targetBounds.isEmpty) return null
+            val x = targetBounds.centerX()
+            val y = targetBounds.centerY()
             return roots.firstNotNullOfOrNull { root -> smallestTextNode(root) { it.contains(x, y) } }
                 ?.takeIf(sameSpot)
         }
@@ -2839,18 +4055,27 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
 
         private fun launch(step: Step, deadline: Long) {
+            // If this app is already open in the expected pop-up window (or in Keep-open-windows mode), keep it in place
+            // instead of tearing down the floating window with FLAG_ACTIVITY_CLEAR_TASK.
+            val existing = liveWindowFor(step.pkg, step.windowPreference)
+            if (existing != null && (step.inPopup || (!willGoHomeOnStart(macro) && !step.fresh))) {
+                later(paced(300, 150)) { advance(true) }
+                return
+            }
             val intent = packageManager.getLaunchIntentForPackage(step.pkg)
             if (intent == null) {
                 toast("${appLabel(this@MacroService, step.pkg)} is not installed")
                 advance(false)
                 return
             }
+            val clearTask = step.fresh && !step.inPopup && willGoHomeOnStart(macro)
             intent.addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
-                    if (step.fresh) Intent.FLAG_ACTIVITY_CLEAR_TASK else Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED,
+                    if (clearTask) Intent.FLAG_ACTIVITY_CLEAR_TASK else Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED,
             )
+            val opts = popupLaunchOptions(step)
             try {
-                startActivity(intent)
+                startActivity(intent, opts)
             } catch (e: Exception) {
                 advance(false)
                 return
@@ -2883,7 +4108,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
         /** The choices in Android's "which copy" question for [label], each with the name it shows there. */
         private fun copyOptions(step: Step, label: String): List<Pair<AccessibilityNodeInfo, String>> =
-            windows.mapNotNull { it.root }
+            allWindows().mapNotNull { it.root }
                 .filter { root ->
                     val p = root.packageName?.toString().orEmpty()
                     p != step.pkg && p != packageName && p !in launcherPkgs
@@ -3045,13 +4270,14 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             triedAutoEnter: Boolean = false,
             autoScrolls: Int = 0,
         ) {
+            val isChrome = step.pkg in OEM_CHROME_PKGS
             // Home screen taps (widgets like the Google search bar) need the home screen to be showing.
-            if (step.pkg in launcherPkgs && !wentHome && rootsFor(step.pkg).isEmpty()) {
+            if (step.pkg in launcherPkgs && !step.inPopup && !wentHome && rootsFor(step.pkg).isEmpty()) {
                 performGlobalAction(GLOBAL_ACTION_HOME)
                 later(900) { click(step, deadline + 900, wentHome = true) }
                 return
             }
-            val appExpected = step.pkg.isNotEmpty() && step.pkg !in launcherPkgs
+            val appExpected = step.pkg.isNotEmpty() && step.pkg !in launcherPkgs && !isChrome
             if (appExpected && rootsFor(step.pkg).isEmpty() && now() < deadline) {
                 later(pollMs()) { click(step, deadline, wentHome = true, triedAutoEnter = triedAutoEnter, autoScrolls = autoScrolls) }
                 return
@@ -3079,17 +4305,26 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             }
             val long = step.type == StepType.LONG_CLICK
             val search = !long && isSearchStep(step)
-            // Search bars often have no stable label, so don't spend the full timeout looking before tapping.
-            val giveUpAt = if (search) minOf(deadline, deadline - FIND_TIMEOUT_MS + 3000) else deadline
+            // Search bars and OEM pop-up chrome controls often have no stable accessibility node, so don't wait the full timeout.
+            val giveUpAt = when {
+                isChrome && !step.hasIdentity -> now()
+                isChrome -> minOf(deadline, deadline - FIND_TIMEOUT_MS + 3000)
+                search -> minOf(deadline, deadline - FIND_TIMEOUT_MS + 3000)
+                else -> deadline
+            }
             val waiting = now() < giveUpAt
             // Wait for the exact element while time remains; only then settle for the closest partial match.
             val node = when {
                 step.link.isNotEmpty() -> findLink(step)
                 step.hasIdentity -> findTarget(step, strict = waiting)
+                isChrome -> null
                 step.nodePath.isNotEmpty() || !step.bounds.isEmpty -> findTarget(step, strict = false)
                 else -> null
             }
             val fallbackPoint = recordedTapPoint(step)
+            val fallbackDisplayId = windowDisplayId(
+                liveWindowFor(step.winPkg.ifEmpty { step.pkg }, step.windowPreference),
+            )
             val prevStep = macro.steps.getOrNull(index - 1)
             when {
                 node != null && step.link.isNotEmpty() -> openResult(step, node, long)
@@ -3117,7 +4352,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 !triedAutoEnter && prevStep?.type == StepType.SET_TEXT &&
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
                     now() > deadline - FIND_TIMEOUT_MS + 2200 -> {
-                    val focused = rootsFor(prevStep.pkg).firstNotNullOfOrNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+                    val focused = rootsFor(prevStep.pkg, prevStep.windowPreference)
+                        .firstNotNullOfOrNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
                     if (focused != null && focused.isEditable) {
                         focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
                         later(1200) { click(step, deadline + 3000, wentHome = true, triedAutoEnter = true, autoScrolls = autoScrolls) }
@@ -3125,9 +4361,9 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                         later(pollMs()) { click(step, deadline, wentHome = true, triedAutoEnter = true, autoScrolls = autoScrolls) }
                     }
                 }
-                step.hasIdentity && waiting && !search && shouldSeek(step) -> seek(step, deadline)
+                step.hasIdentity && waiting && !search && !isChrome && shouldSeek(step) -> seek(step, deadline)
                 // If the previous step scrolled a list and the labeled item is still off-screen, scroll a bit further.
-                prevStep?.type == StepType.SCROLL && (step.text.isNotEmpty() || step.desc.isNotEmpty()) &&
+                prevStep?.type == StepType.SCROLL && !isChrome && (step.text.isNotEmpty() || step.desc.isNotEmpty()) &&
                     autoScrolls < 3 && now() > deadline - FIND_TIMEOUT_MS + 1800 -> {
                     val scrollable = findScrollable(prevStep)
                     val scrolled = scrollable?.performAction(
@@ -3154,11 +4390,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 }
                 // The labelled element never showed up and its old spot now holds something else (another list item,
                 // another button): tapping there would open the wrong thing, so the step is skipped instead.
-                spotHoldsSomethingElse(step, fallbackPoint) -> advance(false)
+                !isChrome && spotHoldsSomethingElse(step, fallbackPoint) -> advance(false)
                 else -> {
                     bar.showTapIndicator(fallbackPoint.x, fallbackPoint.y, R.color.primary)
-                    tap(fallbackPoint.x, fallbackPoint.y, long, step.holdMs) { ok ->
-                        advance(ok && (!step.hasIdentity || step.hasTapPoint))
+                    tap(fallbackPoint.x, fallbackPoint.y, long, step.holdMs, displayId = fallbackDisplayId) { ok ->
+                        advance(ok && (!step.hasIdentity || step.hasTapPoint || isChrome))
                     }
                 }
             }
@@ -3283,13 +4519,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private fun scrolledToReach(): Boolean =
             macro.steps.take(index).lastOrNull { it.type != StepType.WAIT }?.type == StepType.SCROLL
 
-        /** The list the element was in: the one around its recorded spot, otherwise the largest one on screen. */
+        /** The list the element was in: the one around its recorded spot, otherwise the largest one in its window. */
         private fun seekList(step: Step): AccessibilityNodeInfo? {
-            val lists = scrollables(step.pkg)
-            val r = Rect()
-            val area = { n: AccessibilityNodeInfo -> n.getBoundsInScreen(r); r.width().toLong() * r.height() }
-            if (!step.bounds.isEmpty) {
-                lists.filter { n -> n.getBoundsInScreen(r); r.contains(step.bounds.centerX(), step.bounds.centerY()) }
+            val lists = scrollables(step.pkg, step.windowPreference)
+            val exp = expectedBounds(step)
+            val area = { n: AccessibilityNodeInfo -> nodeBounds(n).let { it.width().toLong() * it.height() } }
+            if (!exp.isEmpty) {
+                lists.filter { n -> nodeBounds(n).contains(exp.centerX(), exp.centerY()) }
                     .minByOrNull(area)
                     ?.let { return it }
             }
@@ -3302,13 +4538,17 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
          * ready for typing or the screen has moved on.
          */
         private fun openSearch(step: Step, node: AccessibilityNodeInfo?) {
-            val area = node?.let { n -> Rect().also { n.getBoundsInScreen(it) } } ?: Rect(step.bounds)
+            val area = node?.let(::nodeBounds) ?: expectedBounds(step)
             val point = node?.let { n -> resolveTapPoint(step, n)?.let { safePoint(n, it) ?: it } } ?: recordedTapPoint(step)
+            val displayId = windowDisplayId(
+                runCatching { node?.window }.getOrNull()
+                    ?: liveWindowFor(step.winPkg.ifEmpty { step.pkg }, step.windowPreference),
+            )
             val attempts = mutableListOf<(() -> Unit) -> Unit>()
             if (point != null) {
                 attempts += { done ->
                     bar.showTapIndicator(point.x, point.y, R.color.primary)
-                    tap(point.x, point.y, long = false) { done() }
+                    tap(point.x, point.y, long = false, displayId = displayId) { done() }
                 }
             }
             // Opening Google's search screen directly is the most dependable fallback, so it goes right after the tap.
@@ -3320,7 +4560,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 attempts += { done ->
                     bar.showTapIndicator(x, point.y, R.color.primary)
                     val path = Path().apply { moveTo(x, point.y) }
-                    gesture(GestureDescription.StrokeDescription(path, 0, 180L)) { done() }
+                    gesture(GestureDescription.StrokeDescription(path, 0, 180L), displayId = displayId) { done() }
                 }
             }
             tryAttempts(step, node, area, attempts, 0)
@@ -3385,7 +4625,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             revealed: Boolean = false,
             done: () -> Unit,
         ) {
-            whenSettled(node, Rect().also(node::getBoundsInScreen), 0) { present ->
+            whenSettled(node, nodeBounds(node), 0) { present ->
                 if (!present && onGone != null) {
                     onGone()
                     return@whenSettled
@@ -3393,12 +4633,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 val preferred = if (step != null) resolveTapPoint(step, node) else tapPoint(node)
                 val point = preferred?.let { safePoint(node, it) }
                 val holdMs = step?.holdMs ?: 0L
+                val displayId = windowDisplayId(runCatching { node.window }.getOrNull())
                 tapSignature = screenSignature(step?.pkg ?: node.packageName?.toString().orEmpty())
                 lastTapGesture = point != null
                 when {
                     point != null -> {
                         bar.showTapIndicator(point.x, point.y, R.color.primary)
-                        tap(point.x, point.y, long, holdMs) { ok ->
+                        tap(point.x, point.y, long, holdMs, displayId = displayId) { ok ->
                             if (!ok) {
                                 lastTapGesture = false
                                 performClickAction(node, long)
@@ -3406,7 +4647,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                             done()
                         }
                     }
-                    // Covered by a bar, the keyboard or a dialog: bring it into the open, then measure again.
+                    // Covered by a pop-up window, a bar, the keyboard or a dialog: bring it into the open, then measure again.
                     !revealed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
                         node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id) ->
                         later(400) { clickNode(node, long, step, onGone, revealed = true, done = done) }
@@ -3415,7 +4656,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                     preferred != null -> {
                         lastTapGesture = true
                         bar.showTapIndicator(preferred.x, preferred.y, R.color.primary)
-                        tap(preferred.x, preferred.y, long, holdMs) { done() }
+                        tap(preferred.x, preferred.y, long, holdMs, displayId = displayId) { done() }
                     }
                     else -> done()
                 }
@@ -3450,11 +4691,12 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 return
             }
             val point = tapPoint(node)?.let { safePoint(node, it) }
+            val displayId = windowDisplayId(runCatching { node.window }.getOrNull())
             val viaAction = lastTapGesture && performClickAction(node, long = false)
             if (!viaAction && point != null) {
                 lastTapGesture = true
                 bar.showTapIndicator(point.x, point.y, R.color.primary)
-                tap(point.x, point.y, long = false) { }
+                tap(point.x, point.y, long = false, displayId = displayId) { }
             } else if (!viaAction) {
                 advance(true)
                 return
@@ -3468,14 +4710,15 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             return when (next.type) {
                 StepType.SET_TEXT -> next.input.isNotEmpty() && findEditable(next) == null
                 StepType.CLICK, StepType.LONG_CLICK ->
-                    next.hasIdentity && next.link.isEmpty() && !isSearchStep(next) && findTarget(next, strict = true) == null
+                    next.hasIdentity && next.link.isEmpty() && !isSearchStep(next) && next.pkg !in OEM_CHROME_PKGS &&
+                        findTarget(next, strict = true) == null
                 else -> false
             }
         }
 
         /**
-         * Waits until [node] stops moving (a screen sliding in, a list still loading) so the tap lands where the element
-         * really is, not where it was a moment ago. Reports false if it disappeared meanwhile.
+         * Waits until [node] stops moving (a screen sliding in, a pop-up animating, a list still loading) so the tap
+         * lands where the element really is, not where it was a moment ago. Reports false if it disappeared meanwhile.
          */
         private fun whenSettled(node: AccessibilityNodeInfo, last: Rect, checks: Int, done: (Boolean) -> Unit) {
             later(SETTLE_CHECK_MS) {
@@ -3483,7 +4726,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                     done(false)
                     return@later
                 }
-                val current = Rect().also(node::getBoundsInScreen)
+                val current = nodeBounds(node)
                 if (current == last || checks >= MAX_SETTLE_CHECKS) done(true) else whenSettled(node, current, checks + 1, done)
             }
         }
@@ -3493,7 +4736,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private fun isRepeatTap(step: Step, prev: Step?): Boolean =
             prev != null && step.hasIdentity && step.delayMs < REPEAT_TAP_MS &&
                 (prev.type == StepType.CLICK || prev.type == StepType.LONG_CLICK) &&
-                prev.pkg == step.pkg && prev.viewId == step.viewId && prev.text == step.text && prev.desc == step.desc
+                prev.pkg == step.pkg && prev.inPopup == step.inPopup && prev.viewId == step.viewId &&
+                prev.text == step.text && prev.desc == step.desc
 
         private fun type(step: Step, deadline: Long, triedOpening: Boolean = false) {
             if (copyFailed && step.input.contains(CLIP_MARK)) {
@@ -3519,7 +4763,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 !triedOpening && (step.desc.isEmpty() || mentionsSearch(step.desc)) &&
                     now() > deadline - FIND_TIMEOUT_MS + 2500 -> {
                     // Typing belongs to the app it was recorded in; a home screen search bar would lead elsewhere.
-                    val bar = if (step.pkg in launcherPkgs) null else findSearchBar(step.pkg)
+                    val bar = if (step.pkg in launcherPkgs) null else findSearchBar(step.pkg, step.windowPreference)
                     when {
                         bar != null -> clickNode(bar, long = false) { later(1200) { type(step, deadline + 3000, true) } }
                         step.pkg == GOOGLE_APP && canOpenGoogleSearch(step, GOOGLE_APP) -> {
@@ -3641,7 +4885,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
          */
         private fun enter(step: Step, deadline: Long, raisedKeyboard: Boolean = false) {
             val prevTyped = macro.steps.getOrNull(index - 1)?.takeIf { it.type == StepType.SET_TEXT }
-            val node = rootsFor(step.pkg).firstNotNullOfOrNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+            val node = rootsFor(step.pkg, step.windowPreference)
+                .firstNotNullOfOrNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
                 ?.takeIf { it.isEditable }
                 ?: lastTypedBox(step.pkg)?.also { it.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
                 ?: prevTyped?.let(::findEditable)?.also { it.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
@@ -3711,7 +4956,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 node != null -> scrollNode(node, step, step.count)
                 now() < giveUpAt -> later(pollMs()) { scroll(step, deadline) }
                 // Swiping a different list would only move the wrong thing, so skip the step instead.
-                rootsFor(step.pkg).isEmpty() || scrollables(step.pkg).isNotEmpty() -> advance(false)
+                rootsFor(step.pkg, step.windowPreference).isEmpty() || scrollables(step.pkg, step.windowPreference).isNotEmpty() -> advance(false)
                 // Screens with nothing Android can scroll (games, custom drawing) only respond to a real swipe.
                 else -> swipeTimes(step, step.count)
             }
