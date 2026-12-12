@@ -33,23 +33,12 @@ class MacroAdapter(
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val macro = items[position]
         val context = holder.itemView.context
-        val launchedApps = macro.steps
+        val apps = macro.steps
             .filter { it.type == StepType.LAUNCH_APP || it.type == StepType.OPEN_URL }
             .map { appLabel(context, it.pkg) }
             .distinct()
-        val apps = launchedApps.ifEmpty {
-            macro.steps
-                .map { it.winPkg.ifEmpty { it.pkg } }
-                .filter { it.isNotEmpty() && it != "com.android.systemui" && it != context.packageName }
-                .distinct()
-                .take(3)
-                .map { appLabel(context, it) }
-        }
-        val usesPopup = macro.steps.any { it.inPopup || it.type == StepType.DRAG }
         val parts = mutableListOf("${macro.steps.size} steps")
         if (apps.isNotEmpty()) parts += apps.joinToString(", ")
-        if (usesPopup) parts += "pop-up"
-        if (macro.startMode != StartMode.AUTO) parts += StartMode.label(macro.startMode)
         if (macro.repeat > 1) parts += "runs ${macro.repeat}x"
         if (macro.speed != 1) parts += "speed ${Speed.label(macro.speed)}"
 
