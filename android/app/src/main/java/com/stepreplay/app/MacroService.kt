@@ -36,6 +36,24 @@ import java.util.concurrent.CopyOnWriteArraySet
 import kotlin.math.abs
 import kotlin.math.hypot
 
+/**
+ * A site opened from a page of search results while a task replays. Some sites reload themselves and throw the task
+ * back to those results; remembering the page lets Replay notice that and open the site again.
+ */
+private class SiteVisit(
+    /** The step that tapped the search result. */
+    val step: Step,
+    /** Where that step sits in the task. */
+    val at: Int,
+    /** The other sites the results page links to, which tell that page apart from the site itself. */
+    val resultSites: Set<String>,
+) {
+    val host = step.linkHost
+    /** Set once the site took over from the results page, so a site still loading isn't taken for being sent back. */
+    var left = false
+    var reopens = 0
+}
+
 class MacroService : AccessibilityService() {
 
     enum class Mode { IDLE, RECORDING, PLAYING }
@@ -122,6 +140,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private const val TARGET_URL_KEY = "AccessibilityNodeInfo.targetUrl"
         private const val OFFSCREEN_KEY = "AccessibilityNodeInfo.offscreen"
         private const val LINK_CHECK_MS = 1500L
+        /** A page linking to at least this many other sites is a list of search results. */
+        private const val RESULTS_MIN_SITES = 3
+        /** How many times one site that threw the task back to its search results is opened again. */
+        private const val MAX_SITE_REOPENS = 2
+        /** Buttons that leave a web page on purpose: going back, or closing an app's built-in browser. */
+        private val LEAVE_LABELS = setOf("back", "go back", "navigate up", "close", "close tab", "exit")
+        private val LEAVE_IDS = setOf("back_button", "close_button", "custom_tabs_close_button", "up")
         private val URL_BAR_IDS = listOf("url_bar", "location_bar_edit_text", "mozac_browser_toolbar_url_view", "url_field")
         private val HOST_PATTERN = Regex("^[\\w-]+(\\.[\\w-]+)+(:\\d+)?([/?#].*)?$")
         private const val SYSTEM_UI = "com.android.systemui"
@@ -1534,6 +1559,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
     }
 
+    /** The sites the links in [pkg]'s windows lead to, apart from [except] and Google's own pages. */
+    private fun linkedSites(pkg: String, except: String): Set<String> =
+        rootsFor(pkg).flatMap { root -> collect(root, limit = 5000) { targetUrl(it) != null } }
+            .mapNotNull { node -> targetUrl(node)?.let(::linkHostOf) }
+            .filter { it.isNotEmpty() && it != except && !it.contains("google.") }
+            .toSet()
+
     /** True when [node], or something inside it, shows the words recorded for [step]. */
     private fun showsRecordedText(node: AccessibilityNodeInfo, step: Step): Boolean =
         step.text.isNotEmpty() &&
@@ -2701,6 +2733,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
         private fun beginRound() {
             index = 0
+            visit = null
             performGlobalAction(GLOBAL_ACTION_HOME)
             later(paced(900, 400)) { next() }
         }
@@ -2802,6 +2835,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 skippedForward = null
             }
             if (appCopied) learnAppCopy()
+            noteLeavingSite(step)
             when (step.type) {
                 StepType.LAUNCH_APP -> launch(step, deadline)
                 StepType.BACK -> { performGlobalAction(GLOBAL_ACTION_BACK); advance(true) }
@@ -3272,6 +3306,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             triedAutoEnter: Boolean = false,
             autoScrolls: Int = 0,
         ) {
+            if (sentBack(step)) {
+                reopenSite()
+                return
+            }
             // Home screen taps (widgets like the Google search bar) need the home screen to be showing.
             if (step.pkg in launcherPkgs && !wentHome && rootsFor(step.pkg).isEmpty()) {
                 performGlobalAction(GLOBAL_ACTION_HOME)
@@ -3319,7 +3357,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             val fallbackPoint = recordedTapPoint(step)
             val prevStep = macro.steps.getOrNull(index - 1)
             when {
-                node != null && step.link.isNotEmpty() -> openResult(step, node, long)
+                node != null && step.link.isNotEmpty() -> {
+                    beginVisit(step)
+                    openResult(step, node, long)
+                }
                 node != null && search -> openSearch(step, node)
                 node != null -> {
                     // The element left while waiting for it to stop moving: the screen changed, so look again.
@@ -3371,7 +3412,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 (step.hasIdentity || step.nodePath.isNotEmpty()) && waiting ->
                     later(pollMs()) { click(step, deadline, wentHome = true, triedAutoEnter = triedAutoEnter, autoScrolls = autoScrolls) }
                 // Tapping another result would open the wrong site, so go to the recorded address itself.
-                step.link.isNotEmpty() -> openLinkDirectly(step)
+                step.link.isNotEmpty() -> {
+                    beginVisit(step)
+                    openLinkDirectly(step)
+                }
                 // Tapping the same-looking button on another card would open the wrong thing.
                 step.context.isNotEmpty() -> advance(false)
                 search -> openSearch(step, null)
@@ -3396,32 +3440,122 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
          * follow a link on the accessibility click, which also can't land on a toolbar drawn over the page; a real
          * tap follows only if the page stayed put.
          */
-        private fun openResult(step: Step, node: AccessibilityNodeInfo, long: Boolean, shown: Boolean = false) {
+        private fun openResult(
+            step: Step,
+            node: AccessibilityNodeInfo,
+            long: Boolean,
+            shown: Boolean = false,
+            done: () -> Unit = { advance(true) },
+        ) {
             if (!shown && !onScreen(node) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
-                later(600) { openResult(step, findLink(step) ?: node, long, shown = true) }
+                later(600) { openResult(step, findLink(step) ?: node, long, shown = true, done = done) }
                 return
             }
             val windowBefore = rootInActiveWindow?.windowId
             if (!performClickAction(node, long)) {
-                clickNode(node, long) { advance(true) }
+                clickNode(node, long) { done() }
                 return
             }
             later(LINK_CHECK_MS) {
                 val stayed = node.refresh() && onScreen(node) && rootInActiveWindow?.windowId == windowBefore
-                if (stayed) clickNode(node, long) { advance(true) } else advance(true)
+                if (stayed) {
+                    clickNode(node, long) { done() }
+                } else {
+                    // The results page made way for the site, so seeing it again later means the site sent the task back.
+                    visit?.takeIf { it.host == step.linkHost }?.left = true
+                    done()
+                }
             }
         }
 
-        private fun openLinkDirectly(step: Step) {
-            toast("The result for ${step.linkHost} wasn't on the page, so Replay opened it directly")
+        private fun openLinkDirectly(step: Step, announce: Boolean = true, done: (Boolean) -> Unit = { advance(it) }) {
+            if (announce) toast("The result for ${step.linkHost} wasn't on the page, so Replay opened it directly")
             val view = Intent(Intent.ACTION_VIEW, Uri.parse(step.link))
                 .addCategory(Intent.CATEGORY_BROWSABLE)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             // The app the result was tapped in keeps the next steps working, when it can open links itself.
             val opened = runCatching { startActivity(Intent(view).setPackage(step.pkg)) }.isSuccess ||
                 runCatching { startActivity(view) }.isSuccess
-            if (opened) later(LINK_CHECK_MS) { advance(true) } else advance(false)
+            if (opened) later(LINK_CHECK_MS) { done(true) } else done(false)
+        }
+
+        /** The site opened from search results that the steps after it work on, while those steps run. */
+        private var visit: SiteVisit? = null
+
+        /** Remembers the results page [step] taps a site's result on, unless the tap only goes deeper into that site. */
+        private fun beginVisit(step: Step) {
+            val host = step.linkHost
+            if (host.isEmpty()) return
+            val others = linkedSites(step.pkg, except = host)
+            if (others.size < RESULTS_MIN_SITES) return
+            val current = visit
+            if (current != null && current.host == host && !showsResults(current, others)) return
+            visit = SiteVisit(step, index, others)
+        }
+
+        /** True when the links showing now are mostly those of the results page [v] was opened from. */
+        private fun showsResults(v: SiteVisit, sites: Set<String>): Boolean {
+            val shared = sites.count { it in v.resultSites }
+            return shared >= RESULTS_MIN_SITES && shared * 2 >= v.resultSites.size
+        }
+
+        /**
+         * True when the site opened from search results threw the task back to them (a site that reloads itself and
+         * closes): the results page shows again though no step left the site, and [step] isn't meant for that page.
+         */
+        private fun sentBack(step: Step): Boolean {
+            val v = visit ?: return false
+            if (index <= v.at || v.reopens >= MAX_SITE_REOPENS) return false
+            if (!showsResults(v, linkedSites(v.step.pkg, except = v.host))) {
+                v.left = true
+                return false
+            }
+            return v.left && !tapsResultsLink(step)
+        }
+
+        /** True when [step] taps a link the results page itself shows, like another result. */
+        private fun tapsResultsLink(step: Step): Boolean =
+            step.link.isNotEmpty() &&
+                findLink(step)?.let { linkPage(targetUrl(it).orEmpty()) == linkPage(step.link) } == true
+
+        /**
+         * Opens the site again from its search result, then does the task's steps on the site again from the first
+         * one: whatever they did there was lost when the site threw the task out.
+         */
+        private fun reopenSite() {
+            val v = visit ?: return
+            v.reopens++
+            v.left = false
+            toast("${v.host} sent the task back to the search results, so Replay opened it again")
+            val carryOn = {
+                index = v.at + 1
+                next()
+            }
+            val result = findLink(v.step)
+            if (result != null) openResult(v.step, result, long = false, done = carryOn)
+            else openLinkDirectly(v.step, announce = false) { carryOn() }
+        }
+
+        /**
+         * Steps that leave the site on purpose. Going back may only go back a page on the site, so the results page
+         * showing after it is expected until the site shows again. Home, the recent apps and opening an app end it.
+         */
+        private fun noteLeavingSite(step: Step) {
+            val v = visit ?: return
+            when {
+                step.type == StepType.OPEN_URL && linkHostOf(step.input) == v.host -> Unit
+                step.type == StepType.LAUNCH_APP || step.type == StepType.HOME || step.type == StepType.RECENTS ||
+                    step.type == StepType.OPEN_URL || step.pkg in launcherPkgs -> visit = null
+                step.type == StepType.BACK || isLeaveTap(step) -> v.left = false
+            }
+        }
+
+        /** A tap on a page's or browser's back button, or on the close button of an app's built-in browser. */
+        private fun isLeaveTap(step: Step): Boolean {
+            if (step.type != StepType.CLICK) return false
+            val label = step.desc.ifEmpty { step.text }.trim().lowercase()
+            return label in LEAVE_LABELS || step.viewId.substringAfterLast('/') in LEAVE_IDS
         }
 
         private var stepStartedAt = 0L
@@ -3731,6 +3865,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 prev.pkg == step.pkg && prev.viewId == step.viewId && prev.text == step.text && prev.desc == step.desc
 
         private fun type(step: Step, deadline: Long, triedOpening: Boolean = false) {
+            // The results page has a search box of its own, so this is checked before looking for a box to type in.
+            if (sentBack(step)) {
+                reopenSite()
+                return
+            }
             if (copyFailed && step.input.contains(CLIP_MARK)) {
                 toast("Nothing was pasted, because the copy before it found no text")
                 advance(false)
@@ -3962,6 +4101,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
 
         private fun scroll(step: Step, deadline: Long) {
+            if (sentBack(step)) {
+                reopenSite()
+                return
+            }
             // A scroll that only leads to text being copied. Tasks recorded before Replay 1.18 can hold scrolls the page
             // made by itself while the email loaded; replaying one carries the text away and leaves other words in its
             // spot. The copy reads the text wherever it sits, so when the text is already showing, the scroll is skipped.
