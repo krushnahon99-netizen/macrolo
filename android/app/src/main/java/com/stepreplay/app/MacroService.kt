@@ -70,6 +70,10 @@ class MacroService : AccessibilityService() {
         private const val MIN_PAUSE_MS = 120L
         /** The shortest pause before a step on replay at 1x, so a screen has a moment to react to the step before. */
         private const val MIN_STEP_GAP_MS = 350L
+        /** How long the screen gets to settle after the steps before an insertion point, before recording starts. */
+        private const val INSERT_START_DELAY_MS = 1200L
+        /** Longest pause kept before the first step recorded into an existing task. */
+        private const val INSERT_FIRST_GAP_MS = 1500L
         /** Long pauses are waited out in ticks this long, so the bar can count down and a speed change applies at once. */
         private const val WAIT_TICK_MS = 1000L
         /** Pauses at least this long show the time left on the bar, so a long wait doesn't look stuck. */
@@ -214,12 +218,42 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     // ---------------------------------------------------------------- Recording
 
-    fun startRecording() {
+    /** Where new steps go in an existing task: before the step at [at] (its step count to add them at the end). */
+    private class Insertion(val macroId: String, val at: Int)
+
+    /** Set while recording steps that will be added into an existing task instead of saved as a new one. */
+    private var insertion: Insertion? = null
+
+    /** Set while the steps before an insertion point play, so recording starts right where they leave the phone. */
+    private var pendingInsertion: Insertion? = null
+
+    /**
+     * Records new steps into [macro] before its step at [at]. The steps before that point play first, so the phone is
+     * on the same screen it would be on at that moment of the task, then recording starts from there.
+     */
+    fun recordInto(macro: Macro, at: Int) {
+        if (mode != Mode.IDLE) return
+        val point = at.coerceIn(0, macro.steps.size)
+        if (point == 0) {
+            startRecording(Insertion(macro.id, 0))
+            return
+        }
+        pendingInsertion = Insertion(macro.id, point)
+        toast("Playing steps 1 to $point. Recording starts when they finish.")
+        play(macro.copy(steps = macro.steps.take(point).toMutableList(), repeat = 1))
+    }
+
+    fun startRecording() = startRecording(null)
+
+    private fun startRecording(into: Insertion?) {
         if (mode != Mode.IDLE) return
         refreshPackageSets()
+        insertion = into
         recorded.clear()
         sentTouches.clear()
-        currentPkg = ""
+        val continuing = into != null && into.at > 0
+        // Continuing a task starts in the app it left open; knowing that keeps it from being recorded as "Open app".
+        currentPkg = if (continuing) foregroundPkg().orEmpty() else ""
         keyboardTop = null
         warnedPassword = false
         warnedUnlocatable = false
@@ -244,7 +278,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         imeVisible = isImeOpen()
         recordingStartedAt = SystemClock.uptimeMillis()
         mode = Mode.RECORDING
-        performGlobalAction(GLOBAL_ACTION_HOME)
+        if (!continuing) performGlobalAction(GLOBAL_ACTION_HOME)
         lastStepTime = recordingStartedAt
         bar.show(
             getColor(R.color.record), recordingStatus(), alignEnd = false,
@@ -456,6 +490,12 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             recorded.removeAt(recorded.lastIndex)
         }
         notifyListeners()
+        val into = insertion
+        insertion = null
+        if (into != null) {
+            saveInsertion(into)
+            return
+        }
         if (recorded.isEmpty()) {
             toast("Nothing was recorded")
             openMainScreen(null)
@@ -465,6 +505,34 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         val macro = Macro(UUID.randomUUID().toString(), name, recorded.toMutableList(), recorder = Macro.RECORDER_VERSION)
         MacroStore.upsert(this, macro)
         openMainScreen(macro.id)
+    }
+
+    /** Splices the steps just recorded into the task they were recorded for, then reopens it in the editor. */
+    private fun saveInsertion(into: Insertion) {
+        val stored = MacroStore.get(this, into.macroId)
+        if (stored == null) {
+            toast("The task was deleted while recording")
+            openMainScreen(null)
+            return
+        }
+        if (recorded.isEmpty()) {
+            toast("Nothing new was recorded")
+        } else {
+            val task = stored.forEditing()
+            // The new steps were recorded the 1.15 way (Waits inside the next pause); in the task they keep their own.
+            val added = Macro.ownGaps(recorded)
+            // The first new step waits only as long as it took the screen to settle, not while recording was starting.
+            added[0] = added[0].copy(delayMs = added[0].delayMs.coerceAtMost(INSERT_FIRST_GAP_MS))
+            val at = into.at.coerceIn(0, task.steps.size)
+            task.steps.addAll(at, added)
+            MacroStore.upsert(this, task)
+            toast("Added ${added.size} step(s) to ${stored.name}")
+        }
+        startActivity(
+            Intent(this, EditorActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                .putExtra(EditorActivity.EXTRA_MACRO_ID, into.macroId),
+        )
     }
 
     private fun openMainScreen(renameId: String?) {
@@ -1791,6 +1859,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     fun stopPlayback() {
         val current = player ?: return
+        pendingInsertion = null
         current.cancelled = true
         player = null
         handler.removeCallbacksAndMessages(null)
@@ -2474,7 +2543,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
         /** Wait button pauses right before the current step, which newer recordings count inside the step's own pause. */
         private fun waitedJustBefore(): Long {
-            if (macro.recorder < Macro.WAIT_IN_GAP_RECORDER) return 0L
+            if (!macro.waitsInGap) return 0L
             var waited = 0L
             var i = index - 1
             while (i >= 0 && macro.steps[i].type == StepType.WAIT) waited += macro.steps[i--].delayMs
@@ -2521,6 +2590,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             mode = Mode.IDLE
             bar.hide()
             notifyListeners()
+            val into = pendingInsertion
+            pendingInsertion = null
+            if (into != null) {
+                // Give the last screen a moment to settle so recording starts on what the task really shows.
+                handler.postDelayed({ startRecording(into) }, INSERT_START_DELAY_MS)
+                return
+            }
             toast(if (missed == 0) "Task finished" else "Task finished. $missed step(s) could not be matched exactly.")
         }
 

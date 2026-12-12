@@ -168,7 +168,7 @@ class MainActivity : AppCompatActivity() {
     private fun showMenu(macro: Macro, anchor: View) {
         PopupMenu(this, anchor).apply {
             menu.add(0, 1, 0, "Rename")
-            menu.add(0, 2, 1, "View and edit steps")
+            menu.add(0, 2, 1, "Edit recording")
             menu.add(0, 3, 2, "Repeat: ${macro.repeat}x")
             menu.add(0, 6, 3, "Speed: ${Speed.label(macro.speed)}")
             menu.add(0, 4, 4, "Add to Home screen")
@@ -215,27 +215,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSteps(macro: Macro) {
-        if (macro.steps.isEmpty()) {
-            toast("This task has no steps")
-            return
-        }
-        val labels = macro.steps.mapIndexed { i, step -> "${i + 1}. ${step.label(this)}" }.toTypedArray()
-        MaterialAlertDialogBuilder(this)
-            .setTitle("${macro.name} (tap a step to remove it)")
-            .setItems(labels) { _, which ->
-                MaterialAlertDialogBuilder(this)
-                    .setMessage("Remove step ${which + 1}: ${labels[which].substringAfter(". ")}?")
-                    .setPositiveButton("Remove") { _, _ ->
-                        macro.steps.removeAt(which)
-                        MacroStore.upsert(this, macro)
-                        refresh()
-                        showSteps(macro)
-                    }
-                    .setNegativeButton("Cancel") { _, _ -> showSteps(macro) }
-                    .show()
-            }
-            .setPositiveButton("Done", null)
-            .show()
+        startActivity(Intent(this, EditorActivity::class.java).putExtra(EditorActivity.EXTRA_MACRO_ID, macro.id))
     }
 
     private fun chooseRepeat(macro: Macro) {

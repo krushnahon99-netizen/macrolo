@@ -27,8 +27,21 @@ Replay is an Android app (Android 8.0+) that watches what you do while recording
 - Use **⋮ > Repeat** to run a task several times in a row.
 - Replay waits between steps as long as you did while recording (since Replay 1.15), even for minutes, so a step that has to wait for something to finish still gets that time. Typing and scrolling to find something don't count as waiting. A long wait counts down on the blue bar, like **Step 3/10  Wait 1:45**.
 - Use **⋮ > Speed** to run steps faster: 1x (as recorded) up to 6x, or **Maximum**. Waits get shorter with the speed: a 1 minute wait takes 30 seconds at 2x and 10 seconds at 6x. While a task runs, tap the speed button (like **2x**) on the blue bar to switch to the next speed, even in the middle of a wait; the task keeps it for next time. Pauses added with the **Wait** button stay as long as you set them, at any speed. They count toward the real wait instead of adding to it. If steps start getting missed, an app is slower to load than the chosen speed, so pick a lower one.
-- Use **⋮ > View and edit steps** to remove extra steps that were recorded by mistake. A step shown as **Tap (spot not recorded, record again)** was saved without anything to find it by (usually because **Tap** was off), so Replay skips it and says so. Record the task again to fix it.
+- Use **⋮ > Edit recording** to fix a task (see below). A step shown as **Tap (spot not recorded, record again)** was saved without anything to find it by (usually because **Tap** was off), so Replay skips it and says so. Record the task again to fix it.
 - The version you have installed is shown under the title on Replay's main screen.
+
+## Edit a recording
+
+Open **⋮ > Edit recording** on a task. Each step shows the pause before it.
+
+- **Delete a step:** tap the bin icon. Tap **Undo** if it was the wrong one.
+- **Change a pause:** tap **Pause ...** above a step (or a Wait step) and enter the seconds.
+- **Trim idle time:** shortens every pause longer than the limit you choose (0.5s to 5s). Wait steps you added on purpose are kept.
+- **Reorder:** **⋮ > Move up / Move down** on a step.
+- **Add steps:** tap **Record more** to add at the end, or **⋮ > Record new steps before/after this** on any step. Replay first plays the task up to that point so your phone is on the right screen, then starts recording. Tap **Stop** and the new steps are placed there.
+- Tap **Save** to keep your changes. Going back asks whether to save or discard them.
+
+Every step keeps its own pause, so removing, adding or shortening one never changes the timing of the others, and the task plays like any other.
 
 ## Copy and paste
 
