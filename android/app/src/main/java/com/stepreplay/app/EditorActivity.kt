@@ -263,7 +263,7 @@ class EditorActivity : AppCompatActivity() {
                 return
             }
         }
-        val stayOnScreen = !service.willGoHomeOnStart(task)
+        val stayOnScreen = !service!!.willGoHomeOnStart(task)
         val where = when (at) {
             0 -> if (stayOnScreen) "at the start, keeping your current screen and pop-up windows."
             else "at the start. Recording begins on the Home screen."
