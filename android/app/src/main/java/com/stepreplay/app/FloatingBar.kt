@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.PointF
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -15,6 +16,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -34,6 +36,7 @@ class FloatingBar(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var root: View? = null
     private var rootParams: WindowManager.LayoutParams? = null
+    private var rootAlignEnd = false
     private var statusView: TextView? = null
     private var catcher: View? = null
     private var tapIndicator: View? = null
@@ -62,6 +65,47 @@ class FloatingBar(private val context: Context) {
         }
     }
     private fun color(id: Int) = ContextCompat.getColor(context, id)
+
+    private fun screenBounds(): Rect {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return Rect(windowManager.currentWindowMetrics.bounds)
+        }
+        val metrics = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        val display = windowManager.defaultDisplay
+        if (display != null) display.getRealMetrics(metrics) else metrics.setTo(context.resources.displayMetrics)
+        return Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+    }
+
+    private fun statusBarHeight(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val top = runCatching {
+                windowManager.currentWindowMetrics.windowInsets.getInsets(WindowInsets.Type.statusBars()).top
+            }.getOrDefault(0)
+            if (top > 0) return top
+        }
+        val id = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (id != 0) runCatching { context.resources.getDimensionPixelSize(id) }.getOrDefault(px(28)) else px(28)
+    }
+
+    /** Keeps the floating bar on-screen after rotation, display changes, or button swaps. */
+    fun clampToScreen() {
+        val view = root ?: return
+        val params = rootParams ?: return
+        val screen = screenBounds()
+        val barW = view.width.takeIf { it > 0 } ?: px(220)
+        val barH = view.height.takeIf { it > 0 } ?: px(44)
+        val maxX = (screen.width() - barW).coerceAtLeast(0)
+        val minY = statusBarHeight().coerceAtLeast(px(12))
+        val maxY = (screen.height() - barH - px(16)).coerceAtLeast(minY)
+        val clampedX = params.x.coerceIn(0, maxX)
+        val clampedY = params.y.coerceIn(minY, maxY)
+        if (clampedX != params.x || clampedY != params.y) {
+            params.x = clampedX
+            params.y = clampedY
+            runCatching { windowManager.updateViewLayout(view, params) }
+        }
+    }
 
     fun show(
         dotColor: Int,
@@ -110,13 +154,15 @@ class FloatingBar(private val context: Context) {
         ).apply {
             gravity = Gravity.TOP or if (alignEnd) Gravity.END else Gravity.START
             x = px(8)
-            y = px(96)
-        }
+            y = maxOf(px(96), statusBarHeight() + px(16))
+        }.fillCutout()
         enableDragging(bar, params, alignEnd)
         windowManager.addView(bar, params)
         root = bar
         rootParams = params
+        rootAlignEnd = alignEnd
         statusView = label
+        bar.post { clampToScreen() }
     }
 
     /** Swaps the bar's buttons in place, keeping wherever the user dragged it. Buttons in [active] are highlighted. */
@@ -124,6 +170,7 @@ class FloatingBar(private val context: Context) {
         val bar = root as? LinearLayout ?: return
         while (bar.childCount > 2) bar.removeViewAt(bar.childCount - 1)
         addActions(bar, actions, active)
+        bar.post { clampToScreen() }
     }
 
     private fun addActions(bar: LinearLayout, actions: List<Pair<String, () -> Unit>>, active: Set<String>) {
@@ -457,9 +504,17 @@ class FloatingBar(private val context: Context) {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    val screen = screenBounds()
+                    val barW = v.width.takeIf { it > 0 } ?: px(220)
+                    val barH = v.height.takeIf { it > 0 } ?: px(44)
+                    val maxX = (screen.width() - barW).coerceAtLeast(0)
+                    val minY = statusBarHeight().coerceAtLeast(px(12))
+                    val maxY = (screen.height() - barH - px(16)).coerceAtLeast(minY)
                     val dx = (event.rawX - touchX).toInt()
-                    params.x = if (alignEnd) startX - dx else startX + dx
-                    params.y = startY + (event.rawY - touchY).toInt()
+                    val nextX = if (alignEnd) startX - dx else startX + dx
+                    val nextY = startY + (event.rawY - touchY).toInt()
+                    params.x = nextX.coerceIn(0, maxX)
+                    params.y = nextY.coerceIn(minY, maxY)
                     runCatching { windowManager.updateViewLayout(v, params) }
                     true
                 }
