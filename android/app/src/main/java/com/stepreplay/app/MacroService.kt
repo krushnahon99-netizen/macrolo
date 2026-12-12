@@ -3,7 +3,9 @@ package com.stepreplay.app
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Path
@@ -15,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.ViewConfiguration
@@ -128,6 +131,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private const val PASTE_EXPECTED_MS = 2500L
         /** How long after a tap on a copy button the clipboard is read, once the app has copied. */
         private const val COPY_SETTLE_MS = 700L
+        /** The longest label a copy button has ("Copy", "Copy code", "Tap to copy"); a message starting with "Copy" is longer. */
+        private const val COPY_LABEL_MAX_CHARS = 30
+        private const val COPY_LABEL_MAX_WORDS = 4
+        /** How much longer a text box gets to show what was typed (web pages are slow) before the clipboard is borrowed. */
+        private const val TYPED_RECHECK_MS = 700L
         /**
          * How long a scroll that only leads to a copy waits for the text to show up before scrolling: a web page often
          * is still loading the email when the scroll's turn comes.
@@ -512,9 +520,21 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         return null
     }
 
-    private fun setClipboard(value: String) {
-        getSystemService(ClipboardManager::class.java)
-            ?.setPrimaryClip(ClipData.newPlainText("Replay", value))
+    /** Puts [value] on the clipboard. A [hidden] one shows as dots in Android's "copied" preview, not as the words. */
+    private fun setClipboard(value: String, hidden: Boolean = false) {
+        val clip = ClipData.newPlainText("Replay", value)
+        if (hidden && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.setExtras(PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) })
+        }
+        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
+    }
+
+    private fun clearClipboard() {
+        val clipboard = getSystemService(ClipboardManager::class.java) ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) clipboard.clearPrimaryClip()
+            else clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+        }
     }
 
     private fun rememberClip(text: String?) {
@@ -537,6 +557,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     /** "Copy", "Copy code", "Copy to clipboard", "Tap to copy": a control that puts something on the clipboard. */
     private fun isCopyLabel(label: String): Boolean {
         val word = label.trim().lowercase()
+        // A button says it in a few words; an email or message that merely starts with "Copy" copies nothing.
+        if (word.length > COPY_LABEL_MAX_CHARS || word.split(Regex("\\s+")).size > COPY_LABEL_MAX_WORDS) return false
         return menuCopyWords.any { w -> word == w || word.startsWith("$w ") || word.endsWith(" $w") }
     }
 
@@ -2023,6 +2045,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     fun stopPlayback() {
         val current = player ?: return
         pendingInsertion = null
+        current.returnClipboard()
         current.cancelled = true
         player = null
         handler.removeCallbacksAndMessages(null)
@@ -2033,6 +2056,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     }
 
     private fun cancelEverything() {
+        player?.returnClipboard()
         player?.cancelled = true
         player = null
         handler.removeCallbacksAndMessages(null)
@@ -2777,6 +2801,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 scrollSkipped = skippedForward != null
                 skippedForward = null
             }
+            if (appCopied) learnAppCopy()
             when (step.type) {
                 StepType.LAUNCH_APP -> launch(step, deadline)
                 StepType.BACK -> { performGlobalAction(GLOBAL_ACTION_BACK); advance(true) }
@@ -2785,7 +2810,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 StepType.WAIT -> advance(true)
                 StepType.CLICK, StepType.LONG_CLICK -> {
                     // An app's own copy button puts something new on the clipboard; pastes after it use that.
-                    if (isCopyLabel(step.text) || isCopyLabel(step.desc)) lastCopied = null
+                    if (isCopyLabel(step.text) || isCopyLabel(step.desc)) {
+                        lastCopied = null
+                        appCopied = true
+                    }
                     click(step, deadline)
                 }
                 StepType.SET_TEXT -> type(step, deadline)
@@ -2818,6 +2846,54 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private var copyFailed = false
         /** What the copy step found on the last look; it is copied only once the same words show twice in a row. */
         private var copySeen: String? = null
+        /** True after an app's own copy button was tapped and Replay hasn't learned what it put on the clipboard. */
+        private var appCopied = false
+        /** True while typing has borrowed the clipboard, so it is given back even if the task stops right then. */
+        private var clipOnLoan = false
+
+        /**
+         * What was on the clipboard when the task started, read while Replay's own screen is still in front (the only
+         * moment Android lets it). Only tasks that type need it: a stubborn text box borrows the clipboard, and this is
+         * what goes back on it afterwards.
+         */
+        private val clipBeforeRun: String? =
+            if (macro.steps.any { it.type == StepType.SET_TEXT && it.input.isNotEmpty() }) readClipboard(this@MacroService)
+            else null
+
+        /**
+         * Gives the clipboard back after typing borrowed it: what this task copied, or else what was on it when the task
+         * started. When neither is known it is emptied, so the typed words never stay on it as if they had been copied.
+         */
+        fun returnClipboard() {
+            if (!clipOnLoan) return
+            clipOnLoan = false
+            val keep = lastCopied ?: clipBeforeRun.takeUnless { appCopied }
+            if (keep != null) setClipboard(keep, hidden = true) else clearClipboard()
+            // Whatever an app's copy button put there is gone now.
+            appCopied = false
+        }
+
+        /**
+         * Learns what an app's copy button copied from Android's "copied" preview (Android 13+), so it can be given back
+         * after typing borrows the clipboard. A preview cut short, or shown as dots, isn't the copied text.
+         */
+        private fun learnAppCopy() {
+            val seen = clipboardPreview()
+                ?.takeIf { it.length < CLIP_PREVIEW_MAX && it.any(Char::isLetterOrDigit) }
+                ?: return
+            lastCopied = seen
+            appCopied = false
+        }
+
+        private fun pastesLater(): Boolean = macro.steps.drop(index + 1).any {
+            it.type == StepType.PASTE || (it.type == StepType.SET_TEXT && it.input.contains(CLIP_MARK))
+        }
+
+        /**
+         * Typing may borrow the clipboard, except while it holds what an app's copy button put there for a later paste:
+         * Replay can't tell what that was, so it couldn't give it back.
+         */
+        private fun canBorrowClipboard(): Boolean = lastCopied != null || !appCopied || !pastesLater()
 
         /**
          * Copies what the recorded element shows now, so a changing value (like a one-time code) is current. The page
@@ -2830,6 +2906,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 copyFailed = false
                 setClipboard(v)
                 lastCopied = v
+                appCopied = false
                 advance(true)
             }
             when {
@@ -2941,23 +3018,72 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
 
         private fun launch(step: Step, deadline: Long) {
-            val intent = packageManager.getLaunchIntentForPackage(step.pkg)
+            // Coming back to an app used earlier in this run resumes it, like reopening it yourself. Recordings made
+            // before 1.20 saved every return from the Home screen as a fresh open, so this is decided here, at run time.
+            val opening = if (step.fresh && usedEarlier(step)) step.copy(fresh = false) else step
+            val intent = appIntent(opening)
             if (intent == null) {
                 toast("${appLabel(this@MacroService, step.pkg)} is not installed")
                 advance(false)
                 return
             }
-            intent.addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    if (step.fresh) Intent.FLAG_ACTIVITY_CLEAR_TASK else Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED,
-            )
             try {
                 startActivity(intent)
             } catch (e: Exception) {
                 advance(false)
                 return
             }
-            waitForApp(step.pkg, deadline, launched = step)
+            waitForApp(step.pkg, deadline, launched = opening)
+        }
+
+        /**
+         * True when this run already used the app of [step] before this step: it was left for the Home screen or
+         * another app and is now opened again, which Android resumes on the screen it was left on. The first open of
+         * an app in each run stays fresh. Another copy of the app (a clone) doesn't count as the same app.
+         */
+        private fun usedEarlier(step: Step): Boolean {
+            val before = macro.steps.take(index).filter { it.pkg == step.pkg && it.type != StepType.WAIT }
+            if (before.isEmpty()) return false
+            val opens = before.filter { it.type == StepType.LAUNCH_APP || it.type == StepType.OPEN_URL }
+            return opens.isEmpty() || opens.any { sameCopy(it, step) }
+        }
+
+        /** False only when one open names a copy of the app (a clone) and the other names the original. */
+        private fun sameCopy(a: Step, b: Step): Boolean {
+            val first = copyMark(a) ?: return true
+            val second = copyMark(b) ?: return true
+            return first == second
+        }
+
+        /** True for an open of a copy of the app, false for the original, null when the recording doesn't say. */
+        private fun copyMark(step: Step): Boolean? {
+            val name = step.appCopy.ifEmpty { step.desc }.trim()
+            if (name.isEmpty()) return null
+            val label = appLabel(this@MacroService, step.pkg).trim()
+            return isCopyName(if (label.isEmpty()) name else name.replace(label, " ", ignoreCase = true))
+        }
+
+        /**
+         * Opens an app with exactly the intent its Home screen icon sends. Android brings an app's task back as it
+         * was only when the new intent matches the one that started the task; the package that
+         * getLaunchIntentForPackage adds made it differ, so Android put the app's first screen on top instead. A
+         * [Step.fresh] open clears the app first, so every run begins in the same state.
+         */
+        private fun appIntent(step: Step): Intent? {
+            val component = launcherActivity(step.pkg) ?: return null
+            return Intent.makeMainActivity(component).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    if (step.fresh) Intent.FLAG_ACTIVITY_CLEAR_TASK else Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED,
+            )
+        }
+
+        /** The activity the Home screen icon of [pkg] opens. */
+        private fun launcherActivity(pkg: String): ComponentName? {
+            val icon = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg)
+            packageManager.queryIntentActivities(icon, 0).firstOrNull()?.activityInfo?.let {
+                return ComponentName(it.packageName, it.name)
+            }
+            return packageManager.getLaunchIntentForPackage(pkg)?.component
         }
 
         private fun waitForApp(pkg: String, deadline: Long, enteredAt: Long = 0L, launched: Step? = null) {
@@ -3102,8 +3228,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                     clickNode(touchableAround(icon) ?: icon, long = false) {}
                     return@later
                 }
-                val intent = packageManager.getLaunchIntentForPackage(step.pkg)
-                    ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                val intent = appIntent(step)
                 if (intent != null && runCatching { startActivity(intent) }.isSuccess) pickedCopy = false
             }
         }
@@ -3707,17 +3832,33 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
          * Some boxes (in apps drawn with their own toolkit) say they took the text but stay empty. Those get the text
          * through the keyboard connection, or else pasted in, replacing whatever the box held.
          */
-        private fun confirmTyped(node: AccessibilityNodeInfo, input: String, accepted: Boolean, triedKeyboard: Boolean = false) {
+        private fun confirmTyped(
+            node: AccessibilityNodeInfo,
+            input: String,
+            accepted: Boolean,
+            triedKeyboard: Boolean = false,
+            rechecked: Boolean = false,
+        ) {
             if (input.isEmpty() || !node.refresh() || shows(node, input)) {
                 advance(accepted || input.isEmpty())
                 return
             }
             // The keyboard connection leaves the clipboard alone, so a paste later in the task still gets what it copied.
             if (!triedKeyboard && keyboardReplaceText(node, input)) {
-                later(300) { confirmTyped(node, input, accepted, triedKeyboard = true) }
+                later(300) { confirmTyped(node, input, accepted, triedKeyboard = true, rechecked = rechecked) }
                 return
             }
-            setClipboard(input)
+            // Web pages can take a moment to show typed text. Only a box that really stayed empty borrows the clipboard.
+            if (!rechecked) {
+                later(paced(TYPED_RECHECK_MS, 300L)) { confirmTyped(node, input, accepted, triedKeyboard, rechecked = true) }
+                return
+            }
+            if (!canBorrowClipboard()) {
+                advance(false)
+                return
+            }
+            clipOnLoan = true
+            setClipboard(input, hidden = true)
             node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val length = node.text?.length ?: 0
             if (length > 0) {
@@ -3727,9 +3868,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 })
             }
             node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-            // Put back what the task copied, so a later paste gets that and not these typed words.
-            lastCopied?.let(::setClipboard)
-            later(300) { advance(node.refresh() && shows(node, input)) }
+            later(300) {
+                // Given back only once the box has taken the paste (some apps read the clipboard a moment later).
+                returnClipboard()
+                advance(node.refresh() && shows(node, input))
+            }
         }
 
         private var lastTyped: AccessibilityNodeInfo? = null
@@ -3742,8 +3885,14 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private fun shows(node: AccessibilityNodeInfo, input: String): Boolean {
             val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
             val shown = if (showingHint) "" else node.text?.toString().orEmpty()
-            return shown.trim() == input.trim() || (input.isNotBlank() && shown.contains(input.trim()))
+            if (shown.trim() == input.trim() || (input.isNotBlank() && shown.contains(input.trim()))) return true
+            // Boxes that format what is typed still hold it: spaces in a card number, brackets and dashes in a phone
+            // number, capitals in a code.
+            val wanted = formatFree(input)
+            return wanted.length >= 2 && formatFree(shown).contains(wanted)
         }
+
+        private fun formatFree(text: String): String = text.filterNot { it.isWhitespace() || it in "-()" }.lowercase()
 
         /**
          * Presses Enter in the text box. Many apps ignore Android's Enter command, so when nothing happens the
