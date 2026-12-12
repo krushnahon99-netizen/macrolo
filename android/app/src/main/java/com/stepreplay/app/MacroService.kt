@@ -45,8 +45,12 @@ private class SiteVisit(
     val step: Step,
     /** Where that step sits in the task. */
     val at: Int,
-    /** The other sites the results page links to, which tell that page apart from the site itself. */
-    val resultSites: Set<String>,
+    /**
+     * The pages of other sites the results page links to, which tell that page apart from the site itself. Whole
+     * pages, not just sites: a site's own menus and footer often link to the same sites its search results show
+     * (its X, GitHub or App Store page), but rarely to the same pages.
+     */
+    val resultPages: Set<String>,
 ) {
     val host = step.linkHost
     /** Set once the site took over from the results page, so a site still loading isn't taken for being sent back. */
@@ -144,6 +148,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private const val RESULTS_MIN_SITES = 3
         /** How many times one site that threw the task back to its search results is opened again. */
         private const val MAX_SITE_REOPENS = 2
+        /** How often a run looks whether the site opened from search results has shown yet. */
+        private const val SITE_WATCH_MS = 1000L
+        /** Shorter typed words could be a page's title by chance. */
+        private const val TITLE_MIN_CHARS = 8
         /** Buttons that leave a web page on purpose: going back, or closing an app's built-in browser. */
         private val LEAVE_LABELS = setOf("back", "go back", "navigate up", "close", "close tab", "exit")
         private val LEAVE_IDS = setOf("back_button", "close_button", "custom_tabs_close_button", "up")
@@ -1559,12 +1567,15 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
     }
 
-    /** The sites the links in [pkg]'s windows lead to, apart from [except] and Google's own pages. */
-    private fun linkedSites(pkg: String, except: String): Set<String> =
+    /** The pages the links in [pkg]'s windows open ("site.com/path"), apart from those on [except] and Google's own. */
+    private fun linkedPages(pkg: String, except: String): Set<String> =
         rootsFor(pkg).flatMap { root -> collect(root, limit = 5000) { targetUrl(it) != null } }
-            .mapNotNull { node -> targetUrl(node)?.let(::linkHostOf) }
-            .filter { it.isNotEmpty() && it != except && !it.contains("google.") }
+            .mapNotNull { node -> targetUrl(node) }
+            .filter { url -> linkHostOf(url).let { it.isNotEmpty() && it != except && !it.contains("google.") } }
+            .map(::linkPage)
             .toSet()
+
+    private fun sitesOf(pages: Set<String>): Set<String> = pages.map { it.substringBefore('/') }.toSet()
 
     /** True when [node], or something inside it, shows the words recorded for [step]. */
     private fun showsRecordedText(node: AccessibilityNodeInfo, step: Step): Boolean =
@@ -1818,9 +1829,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             }
             return
         }
+        // Text that isn't in a box at all (a web page naming itself) changes by itself.
+        if (node != null && !node.isEditable) return
         // Typing happens with the keyboard up or in the focused box. Anything else is the app changing its own text,
-        // like a browser's address bar showing "youtube - Google Search" after a search.
-        val typing = keyboardTop != null || keyboardShowing() || node?.isFocused == true
+        // like a browser's address bar showing "youtube - Google Search" after a search. A focused box that's hidden
+        // (a browser's tucked-away address box getting the title of the page that just opened) isn't typed in either.
+        val keyboardUp = keyboardTop != null || keyboardShowing()
+        val typing = keyboardUp || (node != null && node.isFocused && node.isVisibleToUser)
         if (!typing) return
         val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node?.isShowingHintText == true
         val value = if (showingHint) "" else node?.text?.toString() ?: event.text.joinToString("")
@@ -2557,6 +2572,18 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         return editables.minByOrNull { distance(it, step.bounds) }
     }
 
+    /** True when a typed [step]'s words are the title of a web page showing in its app (pages name themselves). */
+    private fun isPageTitle(step: Step): Boolean {
+        val words = step.input.trim()
+        if (words.length < TITLE_MIN_CHARS || words.contains(CLIP_MARK)) return false
+        return rootsFor(step.pkg).any { root ->
+            collect(root, limit = 400) { n ->
+                n.className?.toString() == "android.webkit.WebView" &&
+                    (n.text?.toString()?.trim() == words || n.contentDescription?.toString()?.trim() == words)
+            }.isNotEmpty()
+        }
+    }
+
     private fun scrollables(pkg: String): List<AccessibilityNodeInfo> =
         rootsFor(pkg).flatMap { root -> collect(root) { it.isScrollable && it.isVisibleToUser } }
 
@@ -2786,7 +2813,16 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 return
             }
             val used = if (scaled) WAIT_TICK_MS * speed else WAIT_TICK_MS
-            later(WAIT_TICK_MS) { waitOut(ms - used, scaled, countdown, done) }
+            later(WAIT_TICK_MS) {
+                // A site that throws the task back during a long pause is opened again at once, not after the pause.
+                val upcoming = macro.steps.getOrNull(index)
+                if (upcoming != null && sentBack(upcoming)) {
+                    if (countdown) bar.setStatus(status())
+                    reopenSite()
+                } else {
+                    waitOut(ms - used, scaled, countdown, done)
+                }
+            }
         }
 
         private fun timeLeft(ms: Long): String {
@@ -2807,6 +2843,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
         private fun finish() {
             player = null
+            visit = null
             mode = Mode.IDLE
             bar.hide()
             notifyListeners()
@@ -3487,17 +3524,39 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private fun beginVisit(step: Step) {
             val host = step.linkHost
             if (host.isEmpty()) return
-            val others = linkedSites(step.pkg, except = host)
-            if (others.size < RESULTS_MIN_SITES) return
+            val pages = linkedPages(step.pkg, except = host)
+            if (sitesOf(pages).size < RESULTS_MIN_SITES) return
             val current = visit
-            if (current != null && current.host == host && !showsResults(current, others)) return
-            visit = SiteVisit(step, index, others)
+            if (current != null && current.host == host && !showsResults(current, pages)) return
+            val started = SiteVisit(step, index, pages)
+            visit = started
+            watchSite(started)
         }
 
         /** True when the links showing now are mostly those of the results page [v] was opened from. */
-        private fun showsResults(v: SiteVisit, sites: Set<String>): Boolean {
-            val shared = sites.count { it in v.resultSites }
-            return shared >= RESULTS_MIN_SITES && shared * 2 >= v.resultSites.size
+        private fun showsResults(v: SiteVisit, pages: Set<String>): Boolean {
+            val shared = pages.count { it in v.resultPages }
+            return shared >= RESULTS_MIN_SITES && shared * 2 >= v.resultPages.size
+        }
+
+        /** True while the results page [v] was opened from shows; anything else showing means the site took over. */
+        private fun resultsShowing(v: SiteVisit): Boolean {
+            val showing = showsResults(v, linkedPages(v.step.pkg, except = v.host))
+            if (!showing) v.left = true
+            return showing
+        }
+
+        /**
+         * Looks every second whether the site has taken over from its results page yet. Steps only look when they
+         * start, so a slow site that shows during a pause and throws the task back before the next step would
+         * otherwise never be seen at all, and the results page would look like the site hadn't opened yet.
+         */
+        private fun watchSite(v: SiteVisit) {
+            later(SITE_WATCH_MS) {
+                if (visit !== v) return@later
+                if (!v.left && index > v.at) resultsShowing(v)
+                watchSite(v)
+            }
         }
 
         /**
@@ -3507,11 +3566,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private fun sentBack(step: Step): Boolean {
             val v = visit ?: return false
             if (index <= v.at || v.reopens >= MAX_SITE_REOPENS) return false
-            if (!showsResults(v, linkedSites(v.step.pkg, except = v.host))) {
-                v.left = true
-                return false
-            }
-            return v.left && !tapsResultsLink(step)
+            return resultsShowing(v) && v.left && !tapsResultsLink(step)
         }
 
         /** True when [step] taps a link the results page itself shows, like another result. */
@@ -3873,6 +3928,12 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             if (copyFailed && step.input.contains(CLIP_MARK)) {
                 toast("Nothing was pasted, because the copy before it found no text")
                 advance(false)
+                return
+            }
+            // Tasks recorded before 1.22 can hold a page's title as typed words: browsers put it in their own
+            // hidden address box when a page opens. Typing it would fill the page's own box with the title.
+            if (isPageTitle(step)) {
+                advance(true)
                 return
             }
             val node = findEditable(step)
