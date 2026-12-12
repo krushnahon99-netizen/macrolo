@@ -321,17 +321,85 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     private fun recordCopyAt(x: Float, y: Float) {
         if (mode != Mode.RECORDING) return
-        val node = nodeAt(x.toInt(), y.toInt())
+        val node = textNodeAt(x.toInt(), y.toInt())
         val pkg = node?.packageName?.toString().orEmpty()
-        val value = node?.let(::visibleText).orEmpty()
+        val value = node?.let(::copyText).orEmpty()
         if (node == null || pkg in ignoredPkgs || value.isEmpty()) {
             toast("No text was found there. Try tapping right on the words.")
             return
         }
         setClipboard(value)
         rememberClip(value)
-        addStep(describeNode(StepType.COPY, pkg, node).copy(text = "", desc = "", input = value.take(200)))
+        val anchor = runCatching { copyAnchor(node, value) }.getOrDefault("")
+        addStep(describeNode(StepType.COPY, pkg, node).copy(text = "", desc = "", input = value.take(200), context = anchor))
         toast("Copied: ${value.take(40)}")
+    }
+
+    /** The words a copy takes from an element: its own text, or its spoken label. Never a password or a hint. */
+    private fun copyText(node: AccessibilityNodeInfo): String {
+        if (node.isPassword) return ""
+        val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
+        val own = if (showingHint) "" else node.text?.toString().orEmpty().trim()
+        return own.ifEmpty { node.contentDescription?.toString().orEmpty().trim() }
+    }
+
+    /**
+     * The words right under a finger at (x, y): the smallest element there showing text of its own. A page or a big
+     * container never counts, since its "first text" is just whatever sits at the top of it.
+     */
+    private fun textNodeAt(x: Int, y: Int): AccessibilityNodeInfo? {
+        val root = topWindowAt(x, y)?.root ?: return null
+        return smallestTextNode(root) { it.contains(x, y) }
+    }
+
+    private fun smallestTextNode(root: AccessibilityNodeInfo, where: (Rect) -> Boolean): AccessibilityNodeInfo? {
+        val r = Rect()
+        return collect(root) { n ->
+            n.isVisibleToUser && copyText(n).isNotEmpty() && !coversHalfScreen(n) &&
+                run { n.getBoundsInScreen(r); !r.isEmpty && where(r) }
+        }.minByOrNull { it.getBoundsInScreen(r); r.width().toLong() * r.height() }
+    }
+
+    /**
+     * Fixed words next to the copied text (like "Your code" beside a code), looked for again when the task runs so
+     * it copies the same thing, not whatever happens to be at that spot on the page this time.
+     */
+    private fun copyAnchor(node: AccessibilityNodeInfo, value: String): String {
+        val r = Rect()
+        val screen = screenRect()
+        val limit = screen.width().toLong() * screen.height() / 4
+        var current = node.parent
+        var depth = 0
+        while (current != null && depth < 6) {
+            current.getBoundsInScreen(r)
+            if (r.width().toLong() * r.height() > limit) break
+            collect(current, limit = 300) { it.isVisibleToUser }
+                .map(::copyText)
+                .firstOrNull { t -> t.length in 2..80 && !t.contains(value) && !value.contains(t) }
+                ?.let { return it }
+            current = current.parent
+            depth++
+        }
+        return ""
+    }
+
+    /** True when [label] (a copy step's fixed words) sits next to [node], within the same small area. */
+    private fun hasAnchorNear(node: AccessibilityNodeInfo, label: String): Boolean {
+        val r = Rect()
+        val screen = screenRect()
+        val limit = screen.width().toLong() * screen.height() / 4
+        var current = node.parent
+        var depth = 0
+        while (current != null && depth < 6) {
+            current.getBoundsInScreen(r)
+            if (r.width().toLong() * r.height() > limit) break
+            if (collect(current, limit = 300) { it.isVisibleToUser && copyText(it).equals(label, ignoreCase = true) }.isNotEmpty()) {
+                return true
+            }
+            current = current.parent
+            depth++
+        }
+        return false
     }
 
     private fun recordPasteAt(x: Float, y: Float) {
@@ -2650,35 +2718,105 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
 
         private var lastCopied: String? = null
+        /** True after a copy step found nothing to copy, so the paste after it doesn't paste old clipboard text. */
+        private var copyFailed = false
+        /** What the copy step found on the last look; it is copied only once the same words show twice in a row. */
+        private var copySeen: String? = null
 
-        /** Copies whatever the element shows now, so a changing value (like a one-time code) is current. */
+        /**
+         * Copies what the recorded element shows now, so a changing value (like a one-time code) is current. The page
+         * must hold still first: text read while it is still loading is often a different element's.
+         */
         private fun copy(step: Step, deadline: Long) {
-            val node = findCopySource(step)
-            val value = node?.let(::visibleText).orEmpty()
+            val value = findCopySource(step)?.let(::copyText).orEmpty()
+            val done = { v: String ->
+                copySeen = null
+                copyFailed = false
+                setClipboard(v)
+                lastCopied = v
+                advance(true)
+            }
             when {
+                value.isNotEmpty() && (value == copySeen || now() >= deadline) -> done(value)
                 value.isNotEmpty() -> {
-                    setClipboard(value)
-                    lastCopied = value
-                    advance(true)
+                    copySeen = value
+                    later(paced(400L, 200L)) { copy(step, deadline) }
                 }
-                now() < deadline -> later(pollMs()) { copy(step, deadline) }
-                else -> advance(false)
+                now() < deadline -> {
+                    copySeen = null
+                    later(pollMs()) { copy(step, deadline) }
+                }
+                else -> {
+                    copySeen = null
+                    copyFailed = true
+                    toast("The text to copy was not found, so nothing was copied")
+                    advance(false)
+                }
             }
         }
 
+        /**
+         * The element the copy step recorded, and only that one. Each way of finding it must agree with what was
+         * recorded (same words, same ID, or the same spot next to the same fixed label), never just whatever text
+         * now sits at that spot of the page.
+         */
         private fun findCopySource(step: Step): AccessibilityNodeInfo? {
-            if (step.viewId.isNotEmpty()) {
-                rootsFor(step.pkg).flatMap { it.findAccessibilityNodeInfosByViewId(step.viewId) }
-                    .filter { it.isVisibleToUser }
-                    .minByOrNull { distance(it, step.bounds) }
-                    ?.let { return it }
+            val roots = rootsFor(step.pkg)
+            if (roots.isEmpty()) return null
+            val r = Rect()
+            val usable = { n: AccessibilityNodeInfo ->
+                n.isVisibleToUser && copyText(n).isNotEmpty() && !coversHalfScreen(n) &&
+                    run { n.getBoundsInScreen(r); !r.isEmpty }
             }
+            val nearest = { nodes: List<AccessibilityNodeInfo> ->
+                nodes.minByOrNull { if (step.bounds.isEmpty) 0.0 else distance(it, step.bounds) }
+            }
+            val anchored = { n: AccessibilityNodeInfo -> step.context.isEmpty() || hasAnchorNear(n, step.context) }
+            val sameKind = { n: AccessibilityNodeInfo ->
+                step.className.isEmpty() || n.className?.toString() == step.className
+            }
+            // Recorded before fixed labels were saved: the spot must still be the same element, not a neighbour.
+            val sameSpot = { n: AccessibilityNodeInfo ->
+                if (step.context.isNotEmpty()) sameKind(n) && hasAnchorNear(n, step.context)
+                else !step.bounds.isEmpty && overlap(n, step.bounds) >= 0.5f
+            }
+
+            // 1. The same words are still there (a value that didn't change this time).
+            if (step.input.isNotEmpty()) {
+                val recorded = step.input
+                val same = roots.flatMap { root ->
+                    collect(root) { n ->
+                        usable(n) && copyText(n).let { t -> t == recorded || (recorded.length >= 200 && t.startsWith(recorded)) }
+                    }
+                }
+                nearest(same.filter(anchored).ifEmpty { same })?.let { return it }
+            }
+            // 2. The element's ID, next to the same fixed label when several share it.
+            if (step.viewId.isNotEmpty()) {
+                val byId = roots.flatMap { it.findAccessibilityNodeInfosByViewId(step.viewId) }.filter(usable)
+                nearest(byId.filter(anchored))?.let { return it }
+            }
+            // 3. Its place in the screen's layout, still the same kind of element next to the same label.
+            if (step.nodePath.isNotEmpty()) {
+                roots.firstNotNullOfOrNull { root ->
+                    nodeAtPath(root, step.nodePath)?.takeIf { usable(it) && sameSpot(it) }
+                }?.let { return it }
+            }
+            // 4. The words at the recorded spot, under the same conditions.
             if (step.bounds.isEmpty) return null
-            return nodeAt(step.bounds.centerX(), step.bounds.centerY())
-                ?.takeIf { step.pkg.isEmpty() || it.window?.root?.packageName?.toString() == step.pkg }
+            val x = step.bounds.centerX()
+            val y = step.bounds.centerY()
+            return roots.firstNotNullOfOrNull { root -> smallestTextNode(root) { it.contains(x, y) } }
+                ?.takeIf(sameSpot)
         }
 
         private fun paste(step: Step, deadline: Long) {
+            if (copyFailed) {
+                // The clipboard still holds something from before the task; pasting it would fill the box with junk.
+                toast("Nothing was pasted, because the copy before it found no text")
+                advance(false)
+                return
+            }
             val field = findEditable(step)
             when {
                 field != null -> {
@@ -3358,6 +3496,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 prev.pkg == step.pkg && prev.viewId == step.viewId && prev.text == step.text && prev.desc == step.desc
 
         private fun type(step: Step, deadline: Long, triedOpening: Boolean = false) {
+            if (copyFailed && step.input.contains(CLIP_MARK)) {
+                toast("Nothing was pasted, because the copy before it found no text")
+                advance(false)
+                return
+            }
             val node = findEditable(step)
             when {
                 node != null && step.input.contains(CLIP_MARK) -> typeWithClipboard(node, step.input.split(CLIP_MARK))
