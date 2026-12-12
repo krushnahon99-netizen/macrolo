@@ -11,8 +11,8 @@ android {
         applicationId = "com.stepreplay.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 20
-        versionName = "1.19"
+        versionCode = 21
+        versionName = "1.20"
     }
 
     // A fixed key kept in the repo so every new build installs as an update over the previous one.

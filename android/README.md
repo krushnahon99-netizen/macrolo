@@ -88,7 +88,8 @@ Every step keeps its own pause, so removing, adding or shortening one never chan
 - On web pages, Replay only scrolls to look for a button when the recording scrolled to reach it, and only after the page has had a couple of seconds to load. A button that isn't on the page (often a repeated tap on a button the first tap already replaced) is waited for, then skipped, instead of scrolling the whole page up and down. A link elsewhere on the same site (like a footer link) is never scrolled to unless it shows the recorded words.
 - Tasks recorded with Replay 1.12 or earlier can contain extra copies of a tap, recorded a split second apart on the very same spot. Those copies are skipped when the task runs, so it may show fewer steps than the step list. Taps you repeated yourself (because the page didn't react) are kept, so recording such a task again gives the cleanest result.
 - Taps on Home screen app icons are turned into a direct **Open app** step, so it doesn't matter where the icon is. Taps on widgets, like the Google search bar, are kept as real taps on the Home screen.
-- Each run starts from the Home screen, and apps are opened fresh so every run begins in the same state.
+- Each run starts from the Home screen, and the first time a run opens an app, the app is opened fresh so every run begins in the same state.
+- When you leave an app while recording (Home screen or another app) and come back to it, the task does the same: it reopens the app exactly like its Home screen icon does, so it comes back on the screen it was left on, like inside a project, instead of the app's start screen (since Replay 1.20). This also fixes tasks recorded earlier, without recording them again. Opening a different copy of the app (a clone) still opens that copy fresh.
 
 ## Limits
 

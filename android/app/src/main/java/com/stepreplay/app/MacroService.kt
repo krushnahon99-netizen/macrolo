@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Path
@@ -3017,23 +3018,72 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
 
         private fun launch(step: Step, deadline: Long) {
-            val intent = packageManager.getLaunchIntentForPackage(step.pkg)
+            // Coming back to an app used earlier in this run resumes it, like reopening it yourself. Recordings made
+            // before 1.20 saved every return from the Home screen as a fresh open, so this is decided here, at run time.
+            val opening = if (step.fresh && usedEarlier(step)) step.copy(fresh = false) else step
+            val intent = appIntent(opening)
             if (intent == null) {
                 toast("${appLabel(this@MacroService, step.pkg)} is not installed")
                 advance(false)
                 return
             }
-            intent.addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    if (step.fresh) Intent.FLAG_ACTIVITY_CLEAR_TASK else Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED,
-            )
             try {
                 startActivity(intent)
             } catch (e: Exception) {
                 advance(false)
                 return
             }
-            waitForApp(step.pkg, deadline, launched = step)
+            waitForApp(step.pkg, deadline, launched = opening)
+        }
+
+        /**
+         * True when this run already used the app of [step] before this step: it was left for the Home screen or
+         * another app and is now opened again, which Android resumes on the screen it was left on. The first open of
+         * an app in each run stays fresh. Another copy of the app (a clone) doesn't count as the same app.
+         */
+        private fun usedEarlier(step: Step): Boolean {
+            val before = macro.steps.take(index).filter { it.pkg == step.pkg && it.type != StepType.WAIT }
+            if (before.isEmpty()) return false
+            val opens = before.filter { it.type == StepType.LAUNCH_APP || it.type == StepType.OPEN_URL }
+            return opens.isEmpty() || opens.any { sameCopy(it, step) }
+        }
+
+        /** False only when one open names a copy of the app (a clone) and the other names the original. */
+        private fun sameCopy(a: Step, b: Step): Boolean {
+            val first = copyMark(a) ?: return true
+            val second = copyMark(b) ?: return true
+            return first == second
+        }
+
+        /** True for an open of a copy of the app, false for the original, null when the recording doesn't say. */
+        private fun copyMark(step: Step): Boolean? {
+            val name = step.appCopy.ifEmpty { step.desc }.trim()
+            if (name.isEmpty()) return null
+            val label = appLabel(this@MacroService, step.pkg).trim()
+            return isCopyName(if (label.isEmpty()) name else name.replace(label, " ", ignoreCase = true))
+        }
+
+        /**
+         * Opens an app with exactly the intent its Home screen icon sends. Android brings an app's task back as it
+         * was only when the new intent matches the one that started the task; the package that
+         * getLaunchIntentForPackage adds made it differ, so Android put the app's first screen on top instead. A
+         * [Step.fresh] open clears the app first, so every run begins in the same state.
+         */
+        private fun appIntent(step: Step): Intent? {
+            val component = launcherActivity(step.pkg) ?: return null
+            return Intent.makeMainActivity(component).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    if (step.fresh) Intent.FLAG_ACTIVITY_CLEAR_TASK else Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED,
+            )
+        }
+
+        /** The activity the Home screen icon of [pkg] opens. */
+        private fun launcherActivity(pkg: String): ComponentName? {
+            val icon = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg)
+            packageManager.queryIntentActivities(icon, 0).firstOrNull()?.activityInfo?.let {
+                return ComponentName(it.packageName, it.name)
+            }
+            return packageManager.getLaunchIntentForPackage(pkg)?.component
         }
 
         private fun waitForApp(pkg: String, deadline: Long, enteredAt: Long = 0L, launched: Step? = null) {
@@ -3178,8 +3228,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                     clickNode(touchableAround(icon) ?: icon, long = false) {}
                     return@later
                 }
-                val intent = packageManager.getLaunchIntentForPackage(step.pkg)
-                    ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                val intent = appIntent(step)
                 if (intent != null && runCatching { startActivity(intent) }.isSuccess) pickedCopy = false
             }
         }
