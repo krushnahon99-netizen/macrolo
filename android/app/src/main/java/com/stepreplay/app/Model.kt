@@ -6,6 +6,7 @@ import android.graphics.Rect
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 /**
  * Stands in a typed step's text for a part that was pasted from the clipboard while recording. When the task runs,
@@ -118,7 +119,7 @@ data class Step(
             StepType.BACK -> "Press Back"
             StepType.HOME -> "Go to Home screen"
             StepType.RECENTS -> "Open recent apps"
-            StepType.WAIT -> "Wait ${delayMs / 1000}s"
+            StepType.WAIT -> "Wait ${formatDuration(delayMs)}"
             StepType.COPY -> "Copy text" + if (input.isNotEmpty()) " (was \"${input.take(30)}\")" else ""
             StepType.PASTE -> "Paste clipboard" + if (desc.isNotEmpty()) " into \"${desc.take(30)}\"" else ""
             StepType.OPEN_URL ->
@@ -196,6 +197,13 @@ data class Macro(
     /** Which recorder saved the steps ([RECORDER_VERSION] at the time), so older tasks can be replayed accordingly. */
     val recorder: Int = 1,
 ) {
+    /** True when Wait button pauses are counted inside the pause of the step after them. */
+    val waitsInGap: Boolean get() = recorder in WAIT_IN_GAP_RECORDER until OWN_GAP_RECORDER
+
+    /** The same task with every step holding only its own pause, ready to be edited step by step. */
+    fun forEditing(): Macro =
+        if (waitsInGap) copy(steps = ownGaps(steps), recorder = OWN_GAP_RECORDER) else copy(steps = steps.toMutableList())
+
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("name", name)
@@ -212,6 +220,27 @@ data class Macro(
         const val ECHO_FREE_RECORDER = 2
         /** The first recorder (Replay 1.15) whose Wait button doesn't restart the clock, so a step's pause includes it. */
         const val WAIT_IN_GAP_RECORDER = 4
+        /**
+         * Tasks changed in the step editor (Replay 1.16). Every step keeps only its own pause, apart from any Wait
+         * before it, so removing, adding or shortening one step never changes the timing of the others.
+         */
+        const val OWN_GAP_RECORDER = 5
+
+        /** Takes Wait button pauses out of the pause of the step after them (the 1.15 recorder counts them in it). */
+        fun ownGaps(steps: List<Step>): MutableList<Step> {
+            val out = ArrayList<Step>(steps.size)
+            var waited = 0L
+            for (step in steps) {
+                if (step.type == StepType.WAIT) {
+                    waited += step.delayMs
+                    out += step
+                } else {
+                    out += step.copy(delayMs = (step.delayMs - waited).coerceAtLeast(0L))
+                    waited = 0L
+                }
+            }
+            return out
+        }
 
         fun fromJson(o: JSONObject): Macro {
             val arr = o.optJSONArray("steps") ?: JSONArray()
@@ -235,6 +264,13 @@ object Speed {
     fun label(speed: Int) = if (speed == MAX) "Max" else "${speed}x"
 
     fun next(speed: Int): Int = CHOICES[(CHOICES.indexOf(speed).coerceAtLeast(0) + 1) % CHOICES.size]
+}
+
+/** A pause as people read it: "0.4s", "12s", "1:05". */
+fun formatDuration(ms: Long): String {
+    if (ms < 10_000L) return "%.1fs".format(Locale.US, ms / 1000.0)
+    val seconds = ms / 1000
+    return if (seconds < 60) "${seconds}s" else "%d:%02d".format(Locale.US, seconds / 60, seconds % 60)
 }
 
 fun appLabel(context: Context, pkg: String): String = try {

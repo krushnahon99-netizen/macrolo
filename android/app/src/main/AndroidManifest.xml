@@ -36,6 +36,12 @@
         </activity>
 
         <activity
+            android:name=".EditorActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
             android:name=".RunActivity"
             android:excludeFromRecents="true"
             android:exported="false"
