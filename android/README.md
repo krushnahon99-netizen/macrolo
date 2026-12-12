@@ -63,6 +63,7 @@ Every step keeps its own pause, so removing, adding or shortening one never chan
 ## Links and in-app browsers
 
 - Tapping a link on a web page (like a Google search result) records where the link leads, shown as **Tap ... (link to site.com)**. When the task runs, Replay taps the result that leads to that same site, even if other results show similar words or sit in a different order. If that result isn't on the page at all, Replay opens the address directly.
+- Some sites reload themselves right after opening and throw you back to the search results. When that happens while a task runs, Replay opens the same result again and does the task's steps on that site again from the first one, so it goes on where you went deeper into the site (since Replay 1.21). It tries this up to 2 times per site. Going back yourself in the recording (the Back button, or a page's or browser's back or close button) isn't treated as being thrown out.
 
 - When an app opens a web page in its built-in browser (like Google search results opening a site), Replay records it as **Open link** with the page address. When the task runs, it opens that address directly instead of the browser's start page.
 - Only the address shown in the browser's address bar is saved. Some in-app browsers show just the site name, so a deep page may open at the site's home page.
