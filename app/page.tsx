@@ -1,47 +1,53 @@
+import { DesktopQr } from '@/components/desktop-qr'
+import { DownloadPanel } from '@/components/download-panel'
+import { FeatureList } from '@/components/feature-list'
+import { FloatingBars } from '@/components/floating-bars'
+import { GoodToKnow } from '@/components/good-to-know'
+import { InstallSteps } from '@/components/install-steps'
+import { SiteFooter } from '@/components/site-footer'
+import { SiteHeader } from '@/components/site-header'
+import { getRelease, getSiteUrl } from '@/lib/release'
+
+export const dynamic = 'force-static'
+
 export default function Page() {
+  const release = getRelease()
+
   return (
-    <main
-      style={{
-        colorScheme: 'light dark',
-        position: 'relative',
-        display: 'flex',
-        minHeight: '100vh',
-        alignItems: 'center',
-        justifyContent: 'center',
-        backgroundColor: 'light-dark(#fff, #000)',
-        color: 'light-dark(#000, #fff)',
-      }}
-    >
-      <svg
-        aria-hidden="true"
-        style={{ width: 80, height: 80 }}
-        width={80}
-        height={80}
-        fill="none"
-        viewBox="0 0 20 20"
-        xmlns="http://www.w3.org/2000/svg"
-        stroke="currentColor"
-        strokeWidth="0.5"
-      >
-        <path
-          d="M14.2 14.2H17V6.9375C17 4.76288 15.2371 3 13.0625 3H5.8V5.8M14.2 14.2V7.79063L7.79062 14.2H14.2ZM14.2 14.2V17H6.9375C4.76288 17 3 15.2371 3 13.0625V5.8H5.8M5.8 5.8V12.2313L12.2313 5.8H5.8Z"
-          strokeLinejoin="round"
-        />
-      </svg>
-      <p
-        style={{
-          position: 'absolute',
-          left: '50%',
-          top: 'calc(50% + 56px)',
-          transform: 'translateX(-50%)',
-          whiteSpace: 'nowrap',
-          fontSize: '14px',
-          fontWeight: 500,
-          color: 'light-dark(#71717a, #a1a1aa)',
-        }}
-      >
-        Your v0 generation will show here.
-      </p>
-    </main>
+    <div className="mx-auto flex min-h-dvh max-w-5xl flex-col gap-12 px-5 py-6 md:gap-20 md:px-8 md:py-10">
+      <SiteHeader versionName={release.versionName} />
+
+      <main className="flex flex-col gap-16 md:gap-24">
+        <section className="flex flex-col gap-10 md:flex-row md:items-center md:gap-12">
+          <div className="flex flex-col gap-8 md:flex-1">
+            <div className="flex flex-col gap-4">
+              <h1 className="text-4xl font-extrabold leading-tight tracking-tight text-balance md:text-6xl">
+                Do it once. Replay does it again.
+              </h1>
+              <p className="text-base leading-relaxed text-muted-foreground text-pretty md:text-lg">
+                Replay records the steps you take on your Android phone (opening apps, tapping,
+                typing, scrolling) and repeats them whenever you tap Run.
+              </p>
+            </div>
+            <DownloadPanel release={release} />
+            <DesktopQr url={getSiteUrl()} />
+          </div>
+          <FloatingBars className="md:flex-1" />
+        </section>
+
+        <InstallSteps fileName={release.fileName} />
+
+        <div className="flex flex-col gap-16 md:flex-row md:items-start md:gap-12">
+          <div className="md:flex-1">
+            <FeatureList />
+          </div>
+          <div className="md:flex-1">
+            <GoodToKnow />
+          </div>
+        </div>
+      </main>
+
+      <SiteFooter release={release} />
+    </div>
   )
 }
