@@ -53,12 +53,21 @@ data class Step(
     val appCopy: String = "",
     /** For a scroll: the list was scrolled all the way to its end (or back to its start), so replay goes there too. */
     val toEnd: Boolean = false,
+    /**
+     * For a tap on one item of a list of look-alikes (a video in a feed, a product in a grid): each run taps a
+     * different item of the same kind from that list, picked at random, instead of the one tapped while recording.
+     */
+    val random: Boolean = false,
 ) {
     val hasIdentity: Boolean get() = viewId.isNotEmpty() || text.isNotEmpty() || desc.isNotEmpty() || link.isNotEmpty()
     val hasTapPoint: Boolean get() = tapX >= 0f && tapY >= 0f
+    val isTap: Boolean get() = type == StepType.CLICK || type == StepType.LONG_CLICK
 
     /** False for a tap saved with nothing to find it by: no label, no place in the screen's layout, no position. */
     val canBeLocated: Boolean get() = hasIdentity || hasTapPoint || !bounds.isEmpty || nodePath.isNotEmpty()
+
+    /** A tap with a recorded place to look around, so the items next to it can be told apart and one picked at random. */
+    val canPickRandom: Boolean get() = isTap && (hasTapPoint || !bounds.isEmpty)
 
     /** The site a link leads to, without "www.", like "example.vercel.app". */
     val linkHost: String get() = linkHostOf(link)
@@ -91,6 +100,7 @@ data class Step(
         .put("link", link)
         .put("appCopy", appCopy)
         .put("toEnd", toEnd)
+        .put("random", random)
 
     fun label(context: Context): String {
         val pointLabel = when {
@@ -161,6 +171,7 @@ data class Step(
             link = o.optString("link"),
             appCopy = o.optString("appCopy"),
             toEnd = o.optBoolean("toEnd", false),
+            random = o.optBoolean("random", false),
         )
     }
 }

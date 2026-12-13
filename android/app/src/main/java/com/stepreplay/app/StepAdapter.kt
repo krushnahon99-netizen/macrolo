@@ -13,6 +13,7 @@ class StepAdapter(
     private val onPause: (Int) -> Unit,
     private val onDelete: (Int) -> Unit,
     private val onMore: (Int, View) -> Unit,
+    private val onRandom: (Int) -> Unit,
 ) : RecyclerView.Adapter<StepAdapter.Holder>() {
 
     private var steps: List<Step> = emptyList()
@@ -27,6 +28,7 @@ class StepAdapter(
         val pause: TextView = view.findViewById(R.id.pause)
         val number: TextView = view.findViewById(R.id.number)
         val label: TextView = view.findViewById(R.id.label)
+        val randomBadge: TextView = view.findViewById(R.id.randomBadge)
         val delete: ImageButton = view.findViewById(R.id.delete)
         val more: ImageButton = view.findViewById(R.id.stepMore)
     }
@@ -51,6 +53,15 @@ class StepAdapter(
         holder.label.text = label
         holder.label.setOnClickListener {
             if (step.type == StepType.WAIT) holder.bindingAdapterPosition.takeIf { it >= 0 }?.let(onPause)
+        }
+        if (step.random) {
+            holder.randomBadge.visibility = View.VISIBLE
+            holder.randomBadge.contentDescription =
+                "Step ${position + 1} taps a random item of the same kind each run. Tap to change."
+            holder.randomBadge.setOnClickListener { holder.bindingAdapterPosition.takeIf { it >= 0 }?.let(onRandom) }
+        } else {
+            holder.randomBadge.visibility = View.GONE
+            holder.randomBadge.setOnClickListener(null)
         }
         holder.delete.contentDescription = "Delete step ${position + 1}: $label"
         holder.delete.setOnClickListener { holder.bindingAdapterPosition.takeIf { it >= 0 }?.let(onDelete) }

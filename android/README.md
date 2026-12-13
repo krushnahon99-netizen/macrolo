@@ -39,9 +39,21 @@ Open **⋮ > Edit recording** on a task. Each step shows the pause before it.
 - **Trim idle time:** shortens every pause longer than the limit you choose (0.5s to 5s). Wait steps you added on purpose are kept.
 - **Reorder:** **⋮ > Move up / Move down** on a step.
 - **Add steps:** tap **Record more** to add at the end, or **⋮ > Record new steps before/after this** on any step. Replay first plays the task up to that point so your phone is on the right screen, then starts recording. Tap **Stop** and the new steps are placed there.
+- **Tap a random item:** **⋮ > Tap a random item each run** on a tap (see below). The step then shows a blue **Random item each run** badge. Tap the badge, or **⋮ > Tap the recorded item each run**, to turn it off.
 - Tap **Save** to keep your changes. Going back asks whether to save or discard them.
 
 Every step keeps its own pause, so removing, adding or shortening one never changes the timing of the others, and the task plays like any other.
+
+## Random items
+
+Some taps pick one item out of many that look alike: a video in a YouTube feed, a product in a shop's grid, a result in a search. Normally a task taps the very item you tapped while recording, every run. Set such a tap to **Tap a random item each run** (since Replay 1.27) and each run picks a different one instead.
+
+- The scrolls before the tap still play as recorded, so the task goes as deep into the list as you did, then picks from the items showing there.
+- Only items of the same kind count: the same type of element, about the same size, in the same list as the one you tapped. Headers, buttons and banners in between are never picked.
+- The item you tapped is left out. So are the items the step picked in its last 5 runs, while others are showing, so repeated runs spread over the list.
+- On search results, only results leading to other sites are picked.
+- If no other item like it shows up within about 3 seconds, the task taps the item you tapped and says so.
+- Steps after it that look for words from the item you tapped (like its title on the page it opened) won't find them on a different item. Delete those steps, or set them to random too.
 
 ## Copy and paste
 

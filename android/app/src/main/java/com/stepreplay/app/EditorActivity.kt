@@ -46,7 +46,12 @@ class EditorActivity : AppCompatActivity() {
         saveButton = findViewById(R.id.save)
         empty = findViewById(R.id.emptySteps)
 
-        adapter = StepAdapter(onPause = ::editPause, onDelete = ::deleteStep, onMore = ::showStepMenu)
+        adapter = StepAdapter(
+            onPause = ::editPause,
+            onDelete = ::deleteStep,
+            onMore = ::showStepMenu,
+            onRandom = ::toggleRandom,
+        )
         findViewById<RecyclerView>(R.id.steps).apply {
             layoutManager = LinearLayoutManager(this@EditorActivity)
             adapter = this@EditorActivity.adapter
@@ -150,11 +155,13 @@ class EditorActivity : AppCompatActivity() {
         val step = task.steps.getOrNull(index) ?: return
         PopupMenu(this, anchor).apply {
             menu.add(0, 1, 0, if (step.type == StepType.WAIT) "Change wait time" else "Change pause before")
-            menu.add(0, 2, 1, "Record new steps before this")
-            menu.add(0, 3, 2, "Record new steps after this")
-            if (index > 0) menu.add(0, 4, 3, "Move up")
-            if (index < task.steps.lastIndex) menu.add(0, 5, 4, "Move down")
-            menu.add(0, 6, 5, "Delete")
+            if (step.random) menu.add(0, 7, 1, "Tap the recorded item each run")
+            else if (step.canPickRandom) menu.add(0, 7, 1, "Tap a random item each run")
+            menu.add(0, 2, 2, "Record new steps before this")
+            menu.add(0, 3, 3, "Record new steps after this")
+            if (index > 0) menu.add(0, 4, 4, "Move up")
+            if (index < task.steps.lastIndex) menu.add(0, 5, 5, "Move down")
+            menu.add(0, 6, 6, "Delete")
             setOnMenuItemClickListener { item ->
                 when (item.itemId) {
                     1 -> editPause(index)
@@ -163,10 +170,43 @@ class EditorActivity : AppCompatActivity() {
                     4 -> move(index, index - 1)
                     5 -> move(index, index + 1)
                     6 -> deleteStep(index)
+                    7 -> toggleRandom(index)
                 }
                 true
             }
         }.show()
+    }
+
+    /**
+     * Switches a tap between the item tapped while recording and a random item of the same kind from the same list,
+     * like another video in a feed. Turning it on explains what the run will do first.
+     */
+    private fun toggleRandom(index: Int) {
+        val step = task.steps.getOrNull(index) ?: return
+        if (step.random) {
+            task.steps[index] = step.copy(random = false)
+            changed()
+            toast("Step ${index + 1} taps the recorded item again")
+            return
+        }
+        if (!step.canPickRandom) return
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Tap a random item each run?")
+            .setMessage(
+                "When the task runs, Replay scrolls as far as you did, then taps a different item of the same kind " +
+                    "from that list (another video, product or result) instead of the one you tapped. It avoids the " +
+                    "items it picked in the last few runs.\n\n" +
+                    "If no other item like it is showing, it taps the one you tapped.\n\n" +
+                    "Steps after this one that look for words from the item you tapped (like its title) won't find " +
+                    "them on a different item, so delete those or set them to random too.",
+            )
+            .setPositiveButton("Turn on") { _, _ ->
+                val current = task.steps.getOrNull(index) ?: return@setPositiveButton
+                task.steps[index] = current.copy(random = true)
+                changed()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun move(from: Int, to: Int) {
