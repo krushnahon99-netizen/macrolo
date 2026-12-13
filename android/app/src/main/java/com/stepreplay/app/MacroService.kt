@@ -166,6 +166,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private const val CLIP_PREVIEW_MAX = 500
         /** How long after Clip > Paste or a menu's Paste button the box's change counts as that paste. */
         private const val PASTE_EXPECTED_MS = 2500L
+        /**
+         * How long a task waits for the Paste button of a long-press menu before pressing the box again, and after
+         * that before pasting into the box itself.
+         */
+        private const val PASTE_MENU_WAIT_MS = 2000L
         /** A one-time code row has one small box per character: 4 to 8 of them side by side. */
         private const val CODE_BOXES_MIN = 4
         private const val CODE_BOXES_MAX = 8
@@ -685,6 +690,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         if (word.length > COPY_LABEL_MAX_CHARS || word.split(Regex("\\s+")).size > COPY_LABEL_MAX_WORDS) return false
         return menuCopyWords.any { w -> word == w || word.startsWith("$w ") || word.endsWith(" $w") }
     }
+
+    /** A tap on the Paste button of a long-press menu ("Paste", "Paste as plain text"). */
+    private fun isPasteTap(step: Step): Boolean =
+        step.type == StepType.CLICK && listOf(step.text, step.desc).any { it.trim().lowercase() in pasteWords }
 
     /**
      * Watches for taps that copy or paste: the Copy, Cut and Paste buttons of a long-press menu, and an app's own copy
@@ -2762,6 +2771,22 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         return editables.minByOrNull { distance(it, step.bounds) }
     }
 
+    /**
+     * The text box under a recorded touch, looked for in the app's own windows. Some keyboards report a window much
+     * taller than their keys, which would otherwise seem to cover a box sitting above them.
+     */
+    private fun boxAt(step: Step): AccessibilityNodeInfo? {
+        val point = recordedTapPoint(step) ?: return null
+        val x = point.x.toInt()
+        val y = point.y.toInt()
+        val r = Rect()
+        return rootsFor(step.pkg)
+            .flatMap { root ->
+                collect(root) { n -> n.isEditable && n.isVisibleToUser && run { n.getBoundsInScreen(r); r.contains(x, y) } }
+            }
+            .minByOrNull { it.getBoundsInScreen(r); r.width().toLong() * r.height() }
+    }
+
     /** True when a typed [step]'s words are the title of a web page showing in its app (pages name themselves). */
     private fun isPageTitle(step: Step): Boolean {
         val words = step.input.trim()
@@ -3075,7 +3100,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                         lastCopied = null
                         appCopied = true
                     }
-                    click(step, deadline)
+                    if (isPasteTap(step) && stepBefore()?.type == StepType.LONG_CLICK) tapPasteMenu(step, deadline)
+                    else click(step, deadline)
                 }
                 StepType.SET_TEXT -> type(step, deadline)
                 StepType.ENTER -> enter(step, deadline)
@@ -3528,6 +3554,59 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             toast("Step ${index + 1} was skipped: Replay never recorded where that tap was. Record this task again with Tap on (blue).")
         }
 
+        /** The step before the current one, leaving out Wait button pauses. */
+        private fun stepBefore(): Step? {
+            var i = index - 1
+            while (i >= 0 && macro.steps[i].type == StepType.WAIT) i--
+            return macro.steps.getOrNull(i)
+        }
+
+        /**
+         * Taps the Paste button of the menu that the long-press before it opened. If the menu doesn't show, the box is
+         * held once more the way the recording did; if it still doesn't, the clipboard is pasted into the box directly,
+         * which is what the menu's Paste does.
+         */
+        private fun tapPasteMenu(step: Step, deadline: Long, waitFrom: Long = now(), pressedAgain: Boolean = false) {
+            if (findTarget(step, strict = true) != null) {
+                click(step, deadline)
+                return
+            }
+            if (now() - waitFrom < PASTE_MENU_WAIT_MS) {
+                later(pollMs()) { tapPasteMenu(step, deadline, waitFrom, pressedAgain) }
+                return
+            }
+            val held = stepBefore()
+            val box = held?.let(::heldBox)
+            val point = if (!pressedAgain && held != null && box != null) resolveTapPoint(held, box) else null
+            if (held != null && point != null) {
+                bar.showTapIndicator(point.x, point.y, R.color.primary)
+                tap(point.x, point.y, long = true, holdMs = held.holdMs) {
+                    later(pollMs()) { tapPasteMenu(step, deadline + PASTE_MENU_WAIT_MS, now(), pressedAgain = true) }
+                }
+                return
+            }
+            pasteIntoBox(box)
+        }
+
+        /** The text box the long-press before held its finger on, as it shows now. */
+        private fun heldBox(held: Step): AccessibilityNodeInfo? =
+            boxAt(held) ?: findTarget(held, strict = false)?.let(::editableNear) ?: findEditable(held)
+
+        /**
+         * Pastes into [box] the way a long-press menu's Paste does. A row of code boxes gets it in its first box, and
+         * the app spreads the code over the row itself, just as it did for the menu.
+         */
+        private fun pasteIntoBox(box: AccessibilityNodeInfo?) {
+            val target = box?.takeIf { it.refresh() }?.let { codeBoxRow(it)?.first() ?: it }
+            // A copy that found nothing leaves the clipboard holding something from before the task.
+            if (target == null || copyFailed) {
+                advance(false)
+                return
+            }
+            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            advance(target.performAction(AccessibilityNodeInfo.ACTION_PASTE) || keyboardPaste(target))
+        }
+
         private fun click(
             step: Step,
             deadline: Long,
@@ -3580,7 +3659,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             val node = when {
                 step.link.isNotEmpty() -> findLink(step)
                 step.hasIdentity -> findTarget(step, strict = waiting)
-                step.nodePath.isNotEmpty() || !step.bounds.isEmpty -> findTarget(step, strict = false)
+                // A long-press on a text box recorded by its spot: the box is looked for under the spot even when the
+                // keyboard's window claims it, instead of waiting out the timeout first.
+                step.nodePath.isNotEmpty() || !step.bounds.isEmpty ->
+                    findTarget(step, strict = false) ?: if (long) boxAt(step) else null
                 else -> null
             }
             val fallbackPoint = recordedTapPoint(step)
@@ -4016,6 +4098,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 val preferred = if (step != null) resolveTapPoint(step, node) else tapPoint(node)
                 val point = preferred?.let { safePoint(node, it) }
                 val holdMs = step?.holdMs ?: 0L
+                // A text box opens its Paste menu only for a finger held on it; Android's long-click command doesn't.
+                val holdOnBox = long && node.isEditable
                 tapSignature = screenSignature(step?.pkg ?: node.packageName?.toString().orEmpty())
                 lastTapGesture = point != null
                 when {
@@ -4033,6 +4117,13 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                     !revealed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
                         node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id) ->
                         later(400) { clickNode(node, long, step, onGone, revealed = true, done = done) }
+                    // A text box that still looks covered, most often by a keyboard window reported taller than its
+                    // keys: the finger is held on it anyway, since only that opens its Paste menu.
+                    holdOnBox && preferred != null -> {
+                        lastTapGesture = true
+                        bar.showTapIndicator(preferred.x, preferred.y, R.color.primary)
+                        tap(preferred.x, preferred.y, long, holdMs) { done() }
+                    }
                     // Still covered: the accessibility click reaches exactly this element without touching what's on top.
                     performClickAction(node, long) -> done()
                     preferred != null -> {
@@ -4137,6 +4228,21 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             }
             val node = findEditable(step)
             val row = node?.let(::codeBoxRow)
+            // The long-press menu's Paste, tapped just before, already put the clipboard in. Pasting again would empty
+            // the first box and paste into it alone.
+            if (node != null && step.input == CLIP_MARK && stepBefore()?.let(::isPasteTap) == true) {
+                val boxes = row ?: listOf(node)
+                val filled = boxes.count { it.refresh(); codeBoxText(it).isNotEmpty() }
+                if (filled == boxes.size) {
+                    advance(true)
+                    return
+                }
+                // The app is still putting the digits in, one box after another.
+                if (filled > 0 && now() - stepStartedAt < PASTE_MENU_WAIT_MS) {
+                    later(pollMs()) { type(step, deadline, triedOpening) }
+                    return
+                }
+            }
             when {
                 row != null && fillCodeRow(row, step.input) -> Unit
                 node != null && step.input.contains(CLIP_MARK) -> typeWithClipboard(node, step.input.split(CLIP_MARK))
