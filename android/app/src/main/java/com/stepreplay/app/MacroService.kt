@@ -174,6 +174,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         /** A one-time code row has one small box per character: 4 to 8 of them side by side. */
         private const val CODE_BOXES_MIN = 4
         private const val CODE_BOXES_MAX = 8
+        /** How long an app gets to put in a paste from a long-press menu or the keyboard before a code row is finished. */
+        private const val PASTE_SETTLE_MS = 600L
+        /** The pause between keys when a code is typed into its row one box at a time. */
+        private const val KEY_GAP_MS = 150L
         /** How long after a tap on a copy button the clipboard is read, once the app has copied. */
         private const val COPY_SETTLE_MS = 700L
         /** The longest label a copy button has ("Copy", "Copy code", "Tap to copy"); a message starting with "Copy" is longer. */
@@ -223,6 +227,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private var currentPkg = ""
     private var launcherPkgs = emptySet<String>()
     private var ignoredPkgs = emptySet<String>()
+    private var keyboardPkgs = emptySet<String>()
     private var browserPkgs = emptySet<String>()
     private var captureTouches = true
     private var keyboardTop: Int? = null
@@ -288,7 +293,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             .toSet()
         val keyboards = getSystemService(InputMethodManager::class.java)
             ?.inputMethodList?.map { it.packageName }.orEmpty()
-        ignoredPkgs = keyboards.toSet() + "com.android.systemui" + packageName
+        keyboardPkgs = keyboards.toSet()
+        ignoredPkgs = keyboardPkgs + "com.android.systemui" + packageName
         val browse = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).addCategory(Intent.CATEGORY_BROWSABLE)
         browserPkgs = packageManager.queryIntentActivities(browse, PackageManager.MATCH_ALL)
             .map { it.activityInfo.packageName }
@@ -541,7 +547,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     private fun recordPasteAt(x: Float, y: Float) {
         if (mode != Mode.RECORDING) return
-        val field = nodeAt(x.toInt(), y.toInt())?.let(::editableNear)
+        val field = pasteTargetAt(x.toInt(), y.toInt())
         val pkg = field?.packageName?.toString().orEmpty()
         if (field == null || pkg in ignoredPkgs) {
             toast("That is not a text box. Tap the box you want to paste into.")
@@ -549,17 +555,85 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
         // The paste changes the box's text. That change is recorded as this paste (it takes over the step added here),
         // so typing more in the box afterwards keeps the pasted part as a paste.
+        addStep(describeNode(StepType.PASTE, pkg, field).copy(text = ""))
         pasteExpectedUntil = SystemClock.uptimeMillis() + PASTE_EXPECTED_MS
         val row = codeBoxRow(field)
-        val code = row?.let { readClipboard(this) ?: knownClip }
-        if (row != null && code != null) {
-            // Each box of a code row takes one character, so a pasted code would be cut to its first digit.
-            putInRow(row, codeFor(code, row.size))
-        } else {
+        val size = if (row == null) codeBoxSize(field) else null
+        if (row == null && size == null) {
             field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             if (!field.performAction(AccessibilityNodeInfo.ACTION_PASTE)) toast("This app did not accept the paste")
+            return
         }
-        addStep(describeNode(StepType.PASTE, pkg, field).copy(text = ""))
+        // Each box of a code row takes one character, and a box made for a code keeps only so many characters (or
+        // digits only), so a pasted code would be cut to its first digit, and "Your code is 482913" refused.
+        withRecordedCode(row?.size ?: size ?: 0) { code ->
+            if (mode != Mode.RECORDING) return@withRecordedCode
+            pasteExpectedUntil = SystemClock.uptimeMillis() + PASTE_EXPECTED_MS
+            when {
+                code == null -> {
+                    val target = row?.first() ?: field
+                    target.refresh()
+                    target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    if (!target.performAction(AccessibilityNodeInfo.ACTION_PASTE)) toast("This app did not accept the paste")
+                }
+                row != null -> putInRow(row, code)
+                else -> setBoxText(field, code)
+            }
+        }
+    }
+
+    /**
+     * The text box a tap at (x, y) pastes into: the box tapped, or one inside or around it. Many code rows only draw
+     * their boxes, over one text box that really holds the code (or beside a hidden one); tapping a drawn box gives that
+     * text box.
+     */
+    private fun pasteTargetAt(x: Int, y: Int): AccessibilityNodeInfo? {
+        val node = nodeAt(x, y) ?: return null
+        editableNear(node)?.let { return it }
+        val root = topWindowAt(x, y)?.root ?: return null
+        val r = Rect()
+        collect(root) { n -> n.isEditable && n.isVisibleToUser && run { n.getBoundsInScreen(r); r.contains(x, y) } }
+            .minByOrNull { it.getBoundsInScreen(r); r.width().toLong() * r.height() }
+            ?.let { return it }
+        var current = node.parent
+        var depth = 0
+        while (current != null && depth < 4) {
+            if (coversHalfScreen(current)) break
+            collect(current, limit = 300) { it.isEditable && !it.isPassword }
+                .singleOrNull()
+                ?.takeIf { codeBoxSize(it) != null }
+                ?.let { return it }
+            current = current.parent
+            depth++
+        }
+        return null
+    }
+
+    /**
+     * The one-time code for a paste into a code row or code box of [size] characters (0 when unknown) while recording:
+     * from [hint], the clipboard, or what Replay knows was copied. Android 10 and later hide the clipboard from Replay,
+     * so when none of them holds a code a see-through window takes focus for a moment to read it (that can close the
+     * keyboard). Null when there is no code to find.
+     */
+    private fun withRecordedCode(size: Int, hint: String? = null, done: (String?) -> Unit) {
+        val codeOf = { text: String? -> text?.let { codeForBox(it, size) } }
+        val known = codeOf(hint) ?: codeOf(readClipboard(this)) ?: codeOf(knownClip)
+        if (known != null) {
+            done(known)
+            return
+        }
+        bar.readClipboardWithFocus { text ->
+            text?.let(::rememberClip)
+            done(codeOf(text))
+        }
+    }
+
+    private fun setBoxText(box: AccessibilityNodeInfo, text: String): Boolean {
+        box.refresh()
+        box.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        return box.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        })
     }
 
     /** The words shown by a node, looking into its children when it has none of its own. */
@@ -627,6 +701,69 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         return if (showingHint) "" else node.text?.toString().orEmpty().trim()
     }
 
+    /**
+     * How many characters [node] holds when it is one text box made for a whole one-time code: a box with the code's
+     * boxes drawn over or beside it (how most web pages and many apps build a code row), or a box limited to 4 to 8
+     * characters. Null for any other box. Check [codeBoxRow] first: a row of separate boxes is one of those instead.
+     */
+    private fun codeBoxSize(node: AccessibilityNodeInfo): Int? {
+        if (!node.isEditable || node.isPassword || node.maxTextLength in 1 until CODE_BOXES_MIN) return null
+        drawnCodeBoxes(node)?.let { return it.size }
+        return node.maxTextLength.takeIf { it in CODE_BOXES_MIN..CODE_BOXES_MAX }
+    }
+
+    /**
+     * The boxes drawn for a one-time code around the single text box that really holds it: 4 to 8 shapes of the same
+     * size side by side, none of them a text box, lying over [input] (or near it, when it is hidden). Left to right.
+     */
+    private fun drawnCodeBoxes(input: AccessibilityNodeInfo): List<AccessibilityNodeInfo>? {
+        val r = Rect()
+        input.getBoundsInScreen(r)
+        val minSide = (resources.displayMetrics.density * 12).toInt()
+        val hidden = r.width() < minSide || r.height() < minSide
+        val maxWidth = screenRect().width() / 4
+        val o = Rect()
+        var current = input.parent
+        var depth = 0
+        while (current != null && depth < 3) {
+            if (coversHalfScreen(current)) return null
+            val shapes = collect(current, limit = 300) { n ->
+                n != input && !n.isEditable && n.isVisibleToUser && run {
+                    n.getBoundsInScreen(o)
+                    o.width() in minSide..maxWidth && o.height() >= minSide &&
+                        o.width() <= o.height() * 3 / 2 && o.height() <= o.width() * 2
+                }
+            }.map { it to Rect().also(it::getBoundsInScreen) }
+            val row = boxLineIn(shapes)
+            if (row != null) {
+                val span = Rect(row.first().second).apply { row.forEach { union(it.second) } }
+                if (hidden || Rect.intersects(r, span)) return row.map { it.first }
+            }
+            current = current.parent
+            depth++
+        }
+        return null
+    }
+
+    /** The longest line of 4 to 8 same-size shapes side by side, one per column, left to right. */
+    private fun boxLineIn(shapes: List<Pair<AccessibilityNodeInfo, Rect>>): List<Pair<AccessibilityNodeInfo, Rect>>? {
+        val byLeft = shapes.sortedBy { it.second.left }
+        var best: List<Pair<AccessibilityNodeInfo, Rect>>? = null
+        for ((_, ref) in byLeft) {
+            val line = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
+            for (shape in byLeft) {
+                val b = shape.second
+                val alike = abs(b.centerY() - ref.centerY()) <= ref.height() / 2 &&
+                    abs(b.width() - ref.width()) <= ref.width() / 3 &&
+                    abs(b.height() - ref.height()) <= ref.height() / 3
+                // A shape inside another of the same size (a box and its border) stands in the same column.
+                if (alike && (line.isEmpty() || b.left - line.last().second.left >= ref.width() * 2 / 3)) line += shape
+            }
+            if (line.size in CODE_BOXES_MIN..CODE_BOXES_MAX && line.size > (best?.size ?: 0)) best = line
+        }
+        return best
+    }
+
     /** Fills a row of code boxes one character per box, the way typing the code digit by digit would. */
     private fun putInRow(row: List<AccessibilityNodeInfo>, code: String) {
         for ((i, box) in row.withIndex()) {
@@ -648,6 +785,17 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
 
     /** What a row of [size] code boxes gets from [text]: the code in it, or else its first characters. */
     private fun codeFor(text: String, size: Int): String = codeIn(text, size) ?: text.filter(Char::isLetterOrDigit).take(size)
+
+    /** A one-time code of 4 to 8 digits in [text]: all of it, or a number in it ("Your code is 482 913"). */
+    private fun anyCodeIn(text: String): String? {
+        val plain = text.filter(Char::isLetterOrDigit)
+        if (plain.length in CODE_BOXES_MIN..CODE_BOXES_MAX && plain.all(Char::isDigit)) return plain
+        return Regex("\\d[\\d \\-]*\\d").findAll(text).map { it.value.filter(Char::isDigit) }
+            .firstOrNull { it.length in CODE_BOXES_MIN..CODE_BOXES_MAX }
+    }
+
+    /** The code in [text] for a box or row taking [size] characters (any 4 to 8 digit code when 0), or null. */
+    private fun codeForBox(text: String, size: Int): String? = if (size > 0) codeIn(text, size) else anyCodeIn(text)
 
     /** Puts [value] on the clipboard. A [hidden] one shows as dots in Android's "copied" preview, not as the words. */
     private fun setClipboard(value: String, hidden: Boolean = false) {
@@ -706,12 +854,61 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         val now = SystemClock.uptimeMillis()
         val pkg = node.packageName?.toString().orEmpty()
         when {
-            words.any { it in pasteWords } -> pasteExpectedUntil = now + PASTE_EXPECTED_MS
+            words.any { it in pasteWords } || isClipboardChip(pkg, words) -> {
+                pasteExpectedUntil = now + PASTE_EXPECTED_MS
+                finishCodePasteSoon(knownClip)
+            }
             words.any { it in menuCutWords } -> selectedText(pkg)?.let(::rememberClip)
             words.any { it in menuCopyWords } -> selectedText(pkg)?.let(::rememberClip) ?: learnClipboardSoon(now)
             words.any(::isCopyLabel) -> learnClipboardSoon(now)
         }
     }
+
+    /**
+     * A tap on the keyboard's clipboard chip (or an item of its clipboard panel): it shows what was copied, and tapping
+     * it pastes that.
+     */
+    private fun isClipboardChip(pkg: String, words: List<String>): Boolean {
+        if (pkg !in keyboardPkgs) return false
+        val clip = knownClip?.trim()?.lowercase()?.takeIf { it.length >= 2 } ?: return false
+        val code = anyCodeIn(clip)
+        return words.any { word ->
+            val shown = word.removeSuffix("…").removeSuffix("...").trim()
+            shown.length >= 2 && (shown == clip || shown == code ||
+                (shown.length >= 4 && clip.startsWith(shown)) || (clip.length >= 4 && shown.contains(clip)))
+        }
+    }
+
+    /**
+     * After a paste with a long-press menu's Paste or the keyboard's clipboard: a row of code boxes the app didn't
+     * spread the code over (only the first box got a digit), or a box made for a code that got the paste cut short or
+     * not at all, gets the code the way Clip > Paste puts it in. That change is recorded as this paste, so each run puts
+     * in the code it copied, not this one. [clipBefore] is what was copied, known before the paste changed anything.
+     */
+    private fun finishCodePasteSoon(clipBefore: String?) {
+        handler.postDelayed({
+            if (mode != Mode.RECORDING) return@postDelayed
+            val box = focusedBox() ?: return@postDelayed
+            val row = codeBoxRow(box)
+            if (row != null && row.all { it.refresh(); codeBoxText(it).isNotEmpty() }) return@postDelayed
+            val size = row?.size ?: codeBoxSize(box) ?: return@postDelayed
+            withRecordedCode(size, clipBefore) { code ->
+                if (mode != Mode.RECORDING || code == null) return@withRecordedCode
+                if (row == null && box.refresh() && codeBoxText(box).filter(Char::isLetterOrDigit).equals(code, ignoreCase = true)) {
+                    return@withRecordedCode
+                }
+                pasteExpectedUntil = SystemClock.uptimeMillis() + PASTE_EXPECTED_MS
+                if (row != null) putInRow(row, code) else setBoxText(box, code)
+            }
+        }, PASTE_SETTLE_MS)
+    }
+
+    /** The text box an app has given the keyboard to, leaving out the keyboard, system bars and Replay itself. */
+    private fun focusedBox(): AccessibilityNodeInfo? = windows.asSequence()
+        .mapNotNull { it.root }
+        .filter { it.packageName?.toString() !in ignoredPkgs }
+        .mapNotNull { it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+        .firstOrNull { it.isEditable }
 
     /** The text selected in the app right now (what a long-press menu's Copy button copies), if Android shows it. */
     private fun selectedText(pkg: String): String? {
@@ -3286,24 +3483,108 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             val field = findEditable(step)
             val row = field?.let(::codeBoxRow)
             when {
-                row != null && fillCodeRow(row, CLIP_MARK) -> Unit
-                field != null -> {
-                    field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                    var ok = field.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                    val fallback = lastCopied
-                    if (!ok && fallback != null) {
-                        // Some apps refuse the paste command; type what this task copied instead.
-                        val args = Bundle().apply {
-                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, fallback)
-                        }
-                        ok = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                    }
-                    if (!ok) ok = keyboardPaste(field)
-                    advance(ok)
-                }
+                row != null -> fillCodeRow(row, CLIP_MARK)
+                field != null -> pasteClipboard(field)
                 now() < deadline -> later(pollMs()) { paste(step, deadline) }
                 else -> advance(false)
             }
+        }
+
+        /**
+         * The clipboard's text for a paste that needs it, like a code going in one digit per box: what this task copied,
+         * or the clipboard itself. Android 10 and later hide the clipboard from Replay, so then a see-through window
+         * takes focus for a moment to read it, which can close the keyboard. Null when it can't be read.
+         */
+        private fun withClipboardText(done: (String?) -> Unit) {
+            val known = lastCopied ?: readClipboard(this@MacroService)
+            if (known != null) {
+                done(known)
+                return
+            }
+            bar.readClipboardWithFocus { text ->
+                if (cancelled) return@readClipboardWithFocus
+                if (text != null) {
+                    // What later pastes in this run use, and what goes back on the clipboard after typing borrows it.
+                    lastCopied = text
+                    appCopied = false
+                }
+                done(text)
+            }
+        }
+
+        /**
+         * Pastes the clipboard into [field]. A box made for a one-time code (its boxes drawn over one text box, or
+         * limited to the code's length) gets just the code: it would keep only the start of "Your code is 482913", or
+         * refuse it for not being digits.
+         */
+        private fun pasteClipboard(field: AccessibilityNodeInfo) {
+            val size = codeBoxSize(field)
+            if (size == null) {
+                plainPaste(field)
+                return
+            }
+            withClipboardText { clip ->
+                val code = clip?.let { codeForBox(it, size) }
+                if (code != null && field.refresh()) putCode(field, code) else plainPaste(field)
+            }
+        }
+
+        private fun plainPaste(field: AccessibilityNodeInfo) {
+            field.refresh()
+            field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            var ok = field.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            val fallback = lastCopied
+            if (!ok && fallback != null) {
+                // Some apps refuse the paste command; type what this task copied instead.
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, fallback)
+                }
+                ok = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            }
+            if (!ok) ok = keyboardPaste(field)
+            later(300) { confirmPlainPaste(field, ok) }
+        }
+
+        /**
+         * A box can say it took a paste and still stay empty or keep only its start, like a code box Replay can't tell
+         * is one. It then gets the whole text this task copied, or if it refuses that too, just the code in it.
+         */
+        private fun confirmPlainPaste(field: AccessibilityNodeInfo, pasted: Boolean, rechecked: Boolean = false) {
+            val clip = lastCopied
+            if (clip == null || !field.refresh() || shows(field, clip) || codeBoxText(field).length > CODE_BOXES_MAX) {
+                advance(pasted)
+                return
+            }
+            // Web pages can take a moment to show a paste.
+            if (!rechecked) {
+                later(paced(TYPED_RECHECK_MS, 300L)) { confirmPlainPaste(field, pasted, rechecked = true) }
+                return
+            }
+            val accepted = setBoxText(field, clip)
+            lastTyped = field
+            later(300) {
+                val code = if (field.refresh()) codeStillMissing(field, clip) else null
+                if (code != null) putCode(field, code) else advance(accepted || pasted)
+            }
+        }
+
+        /**
+         * The code to put in [box] when a paste of [clip] went in cut short or not at all, as a box made for a code
+         * does: it keeps 6 characters, or digits only. Null when the box shows the paste, or [clip] holds no code.
+         */
+        private fun codeStillMissing(box: AccessibilityNodeInfo, clip: String?): String? {
+            if (clip == null || shows(box, clip)) return null
+            val code = codeForBox(clip, codeBoxSize(box) ?: 0) ?: return null
+            // A box holding more than a code has text of its own, which isn't overwritten.
+            if (shows(box, code) || codeBoxText(box).length > CODE_BOXES_MAX) return null
+            return code
+        }
+
+        /** Puts a one-time code into one text box that holds the whole code, then checks that it shows. */
+        private fun putCode(field: AccessibilityNodeInfo, code: String) {
+            lastTyped = field
+            val accepted = setBoxText(field, code)
+            later(300) { confirmTyped(field, code, accepted) }
         }
 
         private fun launch(step: Step, deadline: Long) {
@@ -3593,18 +3874,18 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             boxAt(held) ?: findTarget(held, strict = false)?.let(::editableNear) ?: findEditable(held)
 
         /**
-         * Pastes into [box] the way a long-press menu's Paste does. A row of code boxes gets it in its first box, and
-         * the app spreads the code over the row itself, just as it did for the menu.
+         * Pastes the clipboard into [box], as a long-press menu's Paste does. A row of code boxes gets one digit per
+         * box (many apps keep only the first digit of a paste), and a box made for a code gets just the code.
          */
         private fun pasteIntoBox(box: AccessibilityNodeInfo?) {
-            val target = box?.takeIf { it.refresh() }?.let { codeBoxRow(it)?.first() ?: it }
+            val target = box?.takeIf { it.refresh() }
             // A copy that found nothing leaves the clipboard holding something from before the task.
             if (target == null || copyFailed) {
                 advance(false)
                 return
             }
-            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            advance(target.performAction(AccessibilityNodeInfo.ACTION_PASTE) || keyboardPaste(target))
+            val row = codeBoxRow(target)
+            if (row != null) fillCodeRow(row, CLIP_MARK) else pasteClipboard(target)
         }
 
         private fun click(
@@ -4234,7 +4515,9 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 val boxes = row ?: listOf(node)
                 val filled = boxes.count { it.refresh(); codeBoxText(it).isNotEmpty() }
                 if (filled == boxes.size) {
-                    advance(true)
+                    // A box made for a code can keep just the start of the paste ("Your c" of "Your code is 482913").
+                    val missing = if (row == null) codeStillMissing(node, lastCopied) else null
+                    if (missing != null) putCode(node, missing) else advance(true)
                     return
                 }
                 // The app is still putting the digits in, one box after another.
@@ -4245,6 +4528,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             }
             when {
                 row != null && fillCodeRow(row, step.input) -> Unit
+                node != null && step.input == CLIP_MARK && codeBoxSize(node) != null -> pasteClipboard(node)
                 node != null && step.input.contains(CLIP_MARK) -> typeWithClipboard(node, step.input.split(CLIP_MARK))
                 node != null -> {
                     val args = Bundle().apply {
@@ -4308,7 +4592,9 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             val typed = parts.joinToString("")
             val shown = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
             if (shown.length > typed.length && showsInOrder(shown, parts)) {
-                advance(true)
+                // A box made for a code can keep just the start of the paste ("Your c" of "Your code is 482913").
+                val missing = if (typed.isEmpty()) codeStillMissing(node, lastCopied) else null
+                if (missing != null) putCode(node, missing) else advance(true)
                 return
             }
             // The app took no paste (or the clipboard was empty): put in what this run copied itself, if anything.
@@ -4321,26 +4607,54 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             val accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, full)
             })
-            later(300) { confirmTyped(node, full, accepted) }
+            later(300) {
+                // A box that refuses the whole text may still take the code in it, like a box for digits only.
+                val missing = if (typed.isEmpty() && node.refresh()) codeStillMissing(node, copied) else null
+                if (missing != null) putCode(node, missing) else confirmTyped(node, full, accepted)
+            }
         }
 
         /**
          * Fills a row of one-digit code boxes with [input], the clipboard going where it holds [CLIP_MARK]: one
-         * character per box, since a box given the whole code keeps only its first digit. False when the code to
-         * paste isn't known, so the step is done the usual way.
+         * character per box, since a box given the whole code keeps only its first digit. When Replay can't read the
+         * clipboard, it is pasted into the first box for the app to spread. False when there is nothing to put in.
          */
         private fun fillCodeRow(row: List<AccessibilityNodeInfo>, input: String): Boolean {
             val parts = input.split(CLIP_MARK)
-            val clip = if (parts.size > 1) lastCopied ?: readClipboard(this@MacroService) ?: return false else ""
-            val code = codeFor(parts.joinToString(clip), row.size)
-            if (code.isEmpty()) return false
-            putInRow(row, code)
-            lastTyped = row[minOf(code.length, row.size) - 1]
-            later(300) { confirmCodeRow(row, code, triedPaste = false) }
+            if (parts.size == 1) {
+                val code = codeFor(input, row.size)
+                if (code.isEmpty()) return false
+                putCodeInRow(row, code)
+                return true
+            }
+            withClipboardText { clip ->
+                val text = clip?.let { parts.joinToString(it) }
+                // Only a code goes in, never the start of other words that happen to be on the clipboard.
+                val code = text?.let { codeIn(it, row.size) ?: it.filter(Char::isLetterOrDigit).takeIf { c -> c.length <= row.size } }
+                if (code.isNullOrEmpty()) pasteIntoRow(row) else putCodeInRow(row, code)
+            }
             return true
         }
 
-        private fun confirmCodeRow(row: List<AccessibilityNodeInfo>, code: String, triedPaste: Boolean) {
+        private fun putCodeInRow(row: List<AccessibilityNodeInfo>, code: String) {
+            putInRow(row, code)
+            lastTyped = row[minOf(code.length, row.size) - 1]
+            later(300) { confirmCodeRow(row, code, tries = 1) }
+        }
+
+        /** The clipboard couldn't be read: it is pasted into the first box, for the app to spread over the row. */
+        private fun pasteIntoRow(row: List<AccessibilityNodeInfo>) {
+            val first = row.first()
+            first.refresh()
+            first.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            if (!first.performAction(AccessibilityNodeInfo.ACTION_PASTE)) keyboardPaste(first)
+            later(400) {
+                val gone = !first.refresh() || !first.isVisibleToUser
+                advance(gone || row.all { it.refresh(); codeBoxText(it).isNotEmpty() })
+            }
+        }
+
+        private fun confirmCodeRow(row: List<AccessibilityNodeInfo>, code: String, tries: Int) {
             val first = row.first()
             // The boxes went away once filled (a code row that sends itself): the code went in.
             if (!first.refresh() || !first.isVisibleToUser) {
@@ -4353,7 +4667,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 advance(true)
                 return
             }
-            if (!triedPaste && canBorrowClipboard()) {
+            if (tries == 1 && canBorrowClipboard()) {
                 // Some rows only take the code as one paste into the first box, and spread it over the boxes themselves.
                 clipOnLoan = true
                 setClipboard(code, hidden = true)
@@ -4361,11 +4675,34 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 if (!first.performAction(AccessibilityNodeInfo.ACTION_PASTE)) keyboardPaste(first)
                 later(300) {
                     returnClipboard()
-                    confirmCodeRow(row, code, triedPaste = true)
+                    confirmCodeRow(row, code, tries = 2)
                 }
                 return
             }
+            if (tries <= 2 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                // Some rows only react to typing: each key goes into its own box, as the keyboard sends it.
+                typeIntoRow(row, code, at = 0) { later(300) { confirmCodeRow(row, code, tries = 3) } }
+                return
+            }
             advance(false)
+        }
+
+        /** Types [code] through the keyboard connection, one character into each box in turn (Android 13 and later). */
+        private fun typeIntoRow(row: List<AccessibilityNodeInfo>, code: String, at: Int, done: () -> Unit) {
+            val box = row.getOrNull(at)
+            if (at >= code.length || box == null || !box.refresh()) {
+                done()
+                return
+            }
+            box.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            // The keyboard connection moves to the box a moment after it takes focus.
+            later(KEY_GAP_MS) {
+                if (!box.refresh() || !keyboardReplaceText(box, code[at].toString())) {
+                    done()
+                    return@later
+                }
+                later(KEY_GAP_MS) { typeIntoRow(row, code, at + 1, done) }
+            }
         }
 
         private fun showsInOrder(shown: String, parts: List<String>): Boolean {
