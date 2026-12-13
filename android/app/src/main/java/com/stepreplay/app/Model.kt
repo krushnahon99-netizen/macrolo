@@ -51,6 +51,8 @@ data class Step(
     val link: String = "",
     /** For opening a cloned app: the copy picked in Android's "which app" question, by the name shown there. */
     val appCopy: String = "",
+    /** For a scroll: the list was scrolled all the way to its end (or back to its start), so replay goes there too. */
+    val toEnd: Boolean = false,
 ) {
     val hasIdentity: Boolean get() = viewId.isNotEmpty() || text.isNotEmpty() || desc.isNotEmpty() || link.isNotEmpty()
     val hasTapPoint: Boolean get() = tapX >= 0f && tapY >= 0f
@@ -88,6 +90,7 @@ data class Step(
         .put("edge", edge)
         .put("link", link)
         .put("appCopy", appCopy)
+        .put("toEnd", toEnd)
 
     fun label(context: Context): String {
         val pointLabel = when {
@@ -115,7 +118,11 @@ data class Step(
                 if (input == CLIP_MARK) "Paste clipboard" + if (desc.isNotEmpty()) " into \"${desc.take(30)}\"" else ""
                 else "Type \"${input.replace(CLIP_MARK, "[clipboard]").take(40)}\""
             StepType.ENTER -> "Press keyboard Enter"
-            StepType.SCROLL -> "Scroll ${if (forward) "forward" else "back"}" + if (count > 1) " x$count" else ""
+            StepType.SCROLL -> when {
+                toEnd && forward -> "Scroll forward to the end"
+                toEnd -> "Scroll back to the start"
+                else -> "Scroll ${if (forward) "forward" else "back"}" + if (count > 1) " x$count" else ""
+            }
             StepType.BACK -> "Press Back"
             StepType.HOME -> "Go to Home screen"
             StepType.RECENTS -> "Open recent apps"
@@ -153,6 +160,7 @@ data class Step(
             edge = o.optString("edge"),
             link = o.optString("link"),
             appCopy = o.optString("appCopy"),
+            toEnd = o.optBoolean("toEnd", false),
         )
     }
 }

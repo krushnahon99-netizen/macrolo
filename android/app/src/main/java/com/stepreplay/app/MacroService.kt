@@ -97,6 +97,10 @@ class MacroService : AccessibilityService() {
         private const val FAST_SEEK_SETTLE_MS = 350L
         private const val MAX_JUMP_MOVES = 400
         private const val JUMP_MOVE_MS = 150L
+        /** How long a scroll to the end of a list waits for the list to be able to move that way (it may be loading). */
+        private const val END_SCROLL_WAIT_MS = 1500L
+        /** Moves past twice the recorded screens a scroll to the end may take, for a list that grew since recording. */
+        private const val END_EXTRA_MOVES = 10
         private const val ENTER_CHECK_MS = 900L
         private const val MIN_PAUSE_MS = 120L
         /** The shortest pause before a step on replay at 1x, so a screen has a moment to react to the step before. */
@@ -190,6 +194,15 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private var scrollCountUpdatedAt = 0L
     private var lastScrollPos = -1
     private var lastScrollTargetKey = ""
+    /** The first item showing in the last list scrolled, for lists that report items instead of pixels. */
+    private var lastScrollIndex = -1
+    /**
+     * The scroll step being recorded (its place in [recorded]): the swipes counted for it, and how many screens the
+     * list really moved. A fling covers many screens in one swipe, so the step's count goes by whichever is more.
+     */
+    private var scrollStepAt = -1
+    private var scrollStepSwipes = 0
+    private var scrollStepScreens = 0f
     /** Until when scroll events come from the person's last swipe, its fling included. Only used while Tap is on. */
     private var swipeScrollUntil = 0L
     private var swipeScrollCap = 0L
@@ -325,6 +338,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         scrollCountUpdatedAt = 0L
         lastScrollPos = -1
         lastScrollTargetKey = ""
+        lastScrollIndex = -1
+        scrollStepAt = -1
+        scrollStepSwipes = 0
+        scrollStepScreens = 0f
         swipeScrollUntil = 0L
         swipeScrollCap = 0L
         lastWindowChangeTime = 0L
@@ -2012,21 +2029,82 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             fromSwipe -> forward = swipeForward
             knownPos -> forward = pos >= lastScrollPos
         }
+        val moved = screensMoved(event, targetNode, deltaX, deltaY, if (lastScrollTargetKey == targetKey) lastScrollIndex else -1)
         lastScrollTargetKey = targetKey
         if (pos >= 0) lastScrollPos = pos
+        lastScrollIndex = if (event.fromIndex >= 0 && event.toIndex >= event.fromIndex) event.fromIndex else -1
 
         val step = describeNode(StepType.SCROLL, pkg, targetNode).copy(text = "", desc = "", forward = forward)
+        val reachedEnd = atScrollEnd(targetNode, event, forward)
         val last = recorded.lastOrNull()
         if (last != null && last.type == StepType.SCROLL && last.sameTarget(step) && last.forward == forward) {
-            if (!inBurst || now - scrollCountUpdatedAt >= SCROLL_STEP_INTERVAL_MS) {
-                replaceLast(last.copy(count = last.count + 1))
+            if (scrollStepAt != recorded.lastIndex) {
+                scrollStepAt = recorded.lastIndex
+                scrollStepSwipes = last.count
+                scrollStepScreens = 0f
+            }
+            val ticked = !inBurst || now - scrollCountUpdatedAt >= SCROLL_STEP_INTERVAL_MS
+            if (ticked) {
+                scrollStepSwipes++
                 scrollCountUpdatedAt = now
+            }
+            scrollStepScreens += moved
+            val count = scrollStepCount()
+            if (ticked || count != last.count || reachedEnd != last.toEnd) {
+                replaceLast(last.copy(count = count, toEnd = reachedEnd))
             }
             return
         }
         if (inBurst && last?.type == StepType.SCROLL && last.pkg == pkg) return
         scrollCountUpdatedAt = now
-        addStep(step)
+        scrollStepSwipes = 1
+        scrollStepScreens = moved
+        addStep(step.copy(count = scrollStepCount(), toEnd = reachedEnd))
+        scrollStepAt = recorded.lastIndex
+    }
+
+    /** One count replays one screen's worth of scrolling, so a long fling counts as every screen it covered. */
+    private fun scrollStepCount(): Int = maxOf(scrollStepSwipes, (scrollStepScreens + 0.5f).toInt(), 1)
+
+    /**
+     * How many screens of the list one scroll event moved it. Android 9+ reports the pixels moved; lists that only
+     * report which items show are measured in items instead. Returns 0 when the event doesn't say.
+     */
+    private fun screensMoved(
+        event: AccessibilityEvent,
+        list: AccessibilityNodeInfo?,
+        deltaX: Int,
+        deltaY: Int,
+        lastIndex: Int,
+    ): Float {
+        val area = Rect().also { list?.getBoundsInScreen(it) }
+        // A delta of -1 means "not reported".
+        return when {
+            abs(deltaY) > 1 && area.height() > 0 -> abs(deltaY).toFloat() / area.height()
+            abs(deltaX) > 1 && area.width() > 0 -> abs(deltaX).toFloat() / area.width()
+            lastIndex >= 0 && event.fromIndex >= 0 && event.toIndex >= event.fromIndex ->
+                abs(event.fromIndex - lastIndex).toFloat() / (event.toIndex - event.fromIndex + 1)
+            else -> 0f
+        }
+    }
+
+    /**
+     * True when a scroll left the list at its very end (or its start, scrolling back). The list can be longer when
+     * the task runs, so replay then goes all the way instead of the recorded number of screens. The list's own
+     * scroll actions tell most reliably; a list offering none is judged by the position the scroll reported.
+     */
+    private fun atScrollEnd(list: AccessibilityNodeInfo?, event: AccessibilityEvent, forward: Boolean): Boolean {
+        if (list != null && list.refresh() && (canScroll(list, forward = true) || canScroll(list, forward = false))) {
+            return !canScroll(list, forward)
+        }
+        val vertical = event.maxScrollY > 0
+        val max = if (vertical) event.maxScrollY else event.maxScrollX
+        val at = if (vertical) event.scrollY else event.scrollX
+        if (max > 0) return if (forward) at >= max else at <= 0
+        if (event.itemCount > 0 && event.fromIndex >= 0 && event.toIndex >= event.fromIndex) {
+            return if (forward) event.toIndex >= event.itemCount - 1 else event.fromIndex == 0
+        }
+        return false
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
@@ -3644,20 +3722,27 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
          * Scrolls [list] straight to its start or end, without stopping to look on the way. New items appear there,
          * and older ones with the same name sit further along.
          */
-        private fun jumpToEdge(list: AccessibilityNodeInfo, forward: Boolean, moves: Int, done: () -> Unit) {
+        private fun jumpToEdge(
+            list: AccessibilityNodeInfo,
+            forward: Boolean,
+            moves: Int,
+            maxMoves: Int = MAX_JUMP_MOVES,
+            done: () -> Unit,
+        ) {
             if (moves == 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 val rows = list.collectionInfo?.rowCount ?: 0
                 val toPosition = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_TO_POSITION.id
-                if (rows > 0 && list.actionList.any { it.id == toPosition }) {
+                // A one-row list runs sideways (a carousel): its row 0 is its start whichever way it should go.
+                if (rows > 1 && list.actionList.any { it.id == toPosition }) {
                     list.performAction(toPosition, Bundle().apply {
                         putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_ROW_INT, if (forward) rows - 1 else 0)
                         putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_COLUMN_INT, 0)
                     })
-                    later(300) { jumpToEdge(list, forward, 1, done) }
+                    later(300) { jumpToEdge(list, forward, 1, maxMoves, done) }
                     return
                 }
             }
-            if (moves >= MAX_JUMP_MOVES || !list.refresh() || !canScroll(list, forward)) {
+            if (moves >= maxMoves || !list.refresh() || !canScroll(list, forward)) {
                 done()
                 return
             }
@@ -3666,7 +3751,7 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 done()
                 return
             }
-            later(JUMP_MOVE_MS) { jumpToEdge(list, forward, moves + 1, done) }
+            later(JUMP_MOVE_MS) { jumpToEdge(list, forward, moves + 1, maxMoves, done) }
         }
 
         private fun seek(step: Step, deadline: Long) {
@@ -4187,6 +4272,10 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             // a different screen is open.
             val giveUpAt = deadline - FIND_TIMEOUT_MS + 3000
             when {
+                // A list still loading may not scroll that way yet; it gets a moment before counting as already there.
+                node != null && step.toEnd && !canScroll(node, step.forward) &&
+                    now() < deadline - FIND_TIMEOUT_MS + END_SCROLL_WAIT_MS -> later(pollMs()) { scroll(step, deadline) }
+                node != null && step.toEnd -> scrollToEnd(node, step)
                 node != null -> scrollNode(node, step, step.count)
                 now() < giveUpAt -> later(pollMs()) { scroll(step, deadline) }
                 // Swiping a different list would only move the wrong thing, so skip the step instead.
@@ -4205,6 +4294,21 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private fun isWebScroll(step: Step): Boolean =
             step.pkg in browserPkgs || step.className == "android.webkit.WebView" ||
                 findScrollable(step)?.let(::isWebContent) == true
+
+        /**
+         * The recording scrolled the list all the way to its end (or back to its start). It may be longer this time,
+         * so replay keeps going until the list can't move any further, not just the recorded number of screens. A
+         * list that keeps loading more as it nears its end is stopped a fair way past the recorded distance.
+         */
+        private fun scrollToEnd(node: AccessibilityNodeInfo, step: Step) {
+            if (!canScroll(node, forward = true) && !canScroll(node, forward = false)) {
+                scrollNode(node, step, step.count)
+                return
+            }
+            jumpToEdge(node, step.forward, 0, maxMoves = step.count * 2 + END_EXTRA_MOVES) {
+                later(paced(500, 250)) { advance(true) }
+            }
+        }
 
         private fun scrollNode(node: AccessibilityNodeInfo, step: Step, remaining: Int) {
             if (remaining <= 0) {
