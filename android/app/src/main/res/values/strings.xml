@@ -18,5 +18,6 @@
     <string name="save">Save</string>
     <string name="trim_idle">Trim idle time</string>
     <string name="record_more">Record more</string>
+    <string name="random_badge">Random item each run</string>
     <string name="editor_empty">No steps left. Tap Record more to add some, or go back without saving.</string>
 </resources>

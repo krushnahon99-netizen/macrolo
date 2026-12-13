@@ -191,6 +191,19 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
          */
         private const val COPY_READY_WEB_MS = 4000L
         private const val COPY_READY_MS = 1000L
+        /** How long a tap set to pick a random item waits for other items like it to show (a list still loading). */
+        private const val RANDOM_LOOK_MS = 3000L
+        /** How many of one step's latest random picks the next runs avoid, so repeated runs spread over the list. */
+        private const val RANDOM_RECENT_PICKS = 5
+        /** Items of one kind in a list are about as wide as each other; heights vary more (titles wrap to more lines). */
+        private const val SAME_KIND_WIDTH_MIN = 0.75f
+        private const val SAME_KIND_WIDTH_MAX = 1.33f
+        private const val SAME_KIND_HEIGHT_MIN = 0.5f
+        private const val SAME_KIND_HEIGHT_MAX = 2.0f
+        /** An item is picked only when at least this much of its height is on screen, so the tap surely lands on it. */
+        private const val ITEM_SHOWING_MIN = 0.5f
+        /** Elements sharing more than this much of the smaller one's area are one item (a card and the frame inside). */
+        private const val SAME_ITEM_OVERLAP = 0.3f
     }
 
     var mode = Mode.IDLE
@@ -254,6 +267,15 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
     private class BoxText(var text: String, val pastes: MutableList<Pasted> = mutableListOf())
     private val boxTexts = mutableMapOf<String, BoxText>()
     private class TextEdit(val from: Int, val removed: Int, val added: String)
+
+    /** What the items of one list have in common: their class, ID, about the same size, and reacting to touch. */
+    private class ItemKind(val className: String, val viewId: String, val width: Int, val height: Int, val touchable: Boolean)
+
+    /** An item picked at random, where to tap it (as fractions of its width and height), and its name. */
+    private class RandomPick(val node: AccessibilityNodeInfo, val relX: Float, val relY: Float, val name: String)
+
+    /** The latest random picks of each task step ("task id#step index"), so the next runs pick other items. */
+    private val recentPicks = mutableMapOf<String, ArrayDeque<String>>()
 
     /** A touch caught while recording and sent on to the app, kept briefly in case it lands back on the touch layer. */
     private class SentTouch(val path: Path, val start: PointF, val durationMs: Long, val isTap: Boolean, val long: Boolean) {
@@ -2787,6 +2809,173 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         }
     }
 
+    private fun boundsOf(node: AccessibilityNodeInfo): Rect = Rect().also(node::getBoundsInScreen)
+
+    /** How much of the smaller of two areas they share, from 0 (apart) to 1 (one inside the other). */
+    private fun sharedPart(a: Rect, b: Rect): Float {
+        val shared = Rect()
+        if (!shared.setIntersect(a, b)) return 0f
+        val smaller = minOf(a.width().toLong() * a.height(), b.width().toLong() * b.height())
+        return if (smaller <= 0L) 0f else shared.width().toLong() * shared.height() / smaller.toFloat()
+    }
+
+    /** How many levels below [container] the [node] sits, or -1 when it isn't inside it. */
+    private fun depthIn(node: AccessibilityNodeInfo, container: AccessibilityNodeInfo): Int {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 40) {
+            if (current == container) return depth
+            current = current.parent
+            depth++
+        }
+        return -1
+    }
+
+    private fun itemKind(node: AccessibilityNodeInfo): ItemKind {
+        val r = boundsOf(node)
+        return ItemKind(node.className?.toString().orEmpty(), node.viewIdResourceName.orEmpty(), r.width(), r.height(), isTouchable(node))
+    }
+
+    /** The kind of item a recorded tap was on, from what was saved with it, its size scaled to this screen. */
+    private fun recordedKind(step: Step): ItemKind? {
+        val b = step.bounds
+        if (b.width() <= 4 || b.height() <= 4) return null
+        val screen = screenRect()
+        val scale = if (step.screenW > 0 && step.screenW != screen.width()) screen.width() / step.screenW.toFloat() else 1f
+        // A recorded element isn't always the control itself (a label inside it), so reacting to touch isn't required.
+        return ItemKind(step.className, step.viewId, (b.width() * scale).toInt(), (b.height() * scale).toInt(), touchable = false)
+    }
+
+    /** True when [node] is an item of [kind]. The cheap checks come first: this runs over every element on screen. */
+    private fun fitsKind(node: AccessibilityNodeInfo, kind: ItemKind): Boolean {
+        if (kind.className.isNotEmpty() && node.className?.toString() != kind.className) return false
+        if (kind.viewId.isNotEmpty() && node.viewIdResourceName != kind.viewId) return false
+        if (kind.touchable && !isTouchable(node)) return false
+        if (!node.isVisibleToUser) return false
+        val r = boundsOf(node)
+        if (kind.width > 4) {
+            val w = r.width() / kind.width.toFloat()
+            if (w < SAME_KIND_WIDTH_MIN || w > SAME_KIND_WIDTH_MAX) return false
+        }
+        if (kind.height > 4) {
+            val h = r.height() / kind.height.toFloat()
+            if (h < SAME_KIND_HEIGHT_MIN || h > SAME_KIND_HEIGHT_MAX) return false
+        }
+        return true
+    }
+
+    /** True when enough of [node] is on screen to tap it surely, measured against how tall items of its kind are. */
+    private fun showsEnough(node: AccessibilityNodeInfo, kind: ItemKind): Boolean {
+        if (!onScreen(node)) return false
+        val visible = boundsOf(node)
+        if (!visible.intersect(screenRect())) return false
+        return kind.height <= 4 || visible.height() >= kind.height * ITEM_SHOWING_MIN
+    }
+
+    /**
+     * The item the recorded tap stands for right now, to compare the others with: the recorded element itself when
+     * it's showing, otherwise what sits under the recorded spot in the same list, if it looks like what was tapped.
+     */
+    private fun randomTemplate(step: Step, list: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (step.hasIdentity) findTarget(step, strict = true)?.let { return it }
+        val point = recordedTapPoint(step) ?: return null
+        val under = spotTarget(step, point) ?: return null
+        if (coversHalfScreen(under) || (list != null && !isInside(under, list))) return null
+        val recorded = recordedKind(step) ?: return under
+        return under.takeIf { fitsKind(it, recorded) }
+    }
+
+    /**
+     * True when [node] is the item tapped while recording. A card told apart by another label on it is found by that
+     * label; a search result by the site it leads to; anything else by its words.
+     */
+    private fun isRecordedItem(node: AccessibilityNodeInfo, step: Step): Boolean = when {
+        step.context.isNotEmpty() -> inContext(node, step) || collect(node, limit = 300) { textMatches(it, step.context) }.isNotEmpty()
+        step.link.isNotEmpty() -> linkHostOf(runCatching { linkOf(node) }.getOrDefault("")) == step.linkHost
+        step.text.isNotEmpty() || step.desc.isNotEmpty() ->
+            sameElement(node, step) || showsRecordedText(node, step) ||
+                (step.desc.isNotEmpty() && collect(node, limit = 100) { nodeMatchesLabel(it, step.desc) }.isNotEmpty())
+        else -> false
+    }
+
+    /** Words that name an item (like a video's title), to remember which items were picked lately. */
+    private fun itemName(node: AccessibilityNodeInfo): String =
+        ownText(node).ifEmpty {
+            collect(node, limit = 100) { it.isVisibleToUser && ownText(it).isNotEmpty() }.firstOrNull()?.let(::ownText).orEmpty()
+        }.take(120)
+
+    /** Where on its item the recorded tap landed, as fractions of the item's width and height (its middle if unknown). */
+    private fun tapFractions(step: Step, template: Rect?): Pair<Float, Float> {
+        val b = step.bounds
+        if (step.hasTapPoint && b.width() > 4 && b.height() > 4) {
+            return ((step.tapX - b.left) / b.width()).coerceIn(0f, 1f) to ((step.tapY - b.top) / b.height()).coerceIn(0f, 1f)
+        }
+        val point = recordedTapPoint(step)
+        if (template != null && point != null && !template.isEmpty && template.contains(point.x.toInt(), point.y.toInt())) {
+            return ((point.x - template.left) / template.width()).coerceIn(0f, 1f) to
+                ((point.y - template.top) / template.height()).coerceIn(0f, 1f)
+        }
+        return 0.5f to 0.5f
+    }
+
+    /** The spot at fractions [relX], [relY] of [node]'s size, kept within the part of it that is on screen. */
+    private fun pointOn(node: AccessibilityNodeInfo, relX: Float, relY: Float): PointF? {
+        val full = boundsOf(node)
+        val visible = Rect(full)
+        if (!visible.intersect(screenRect()) || visible.isEmpty) return null
+        val x = (full.left + full.width() * relX).coerceIn(visible.left + 2f, (visible.right - 2f).coerceAtLeast(visible.left + 2f))
+        val y = (full.top + full.height() * relY).coerceIn(visible.top + 2f, (visible.bottom - 2f).coerceAtLeast(visible.top + 2f))
+        return PointF(x, y)
+    }
+
+    /**
+     * Picks a random item of the same kind as the recorded one from the list it was in: another video in a feed,
+     * another product in a grid, another search result. The recorded item itself is left out, and so are the items
+     * picked in the [recent] runs while others remain. Null when no other item like it is showing.
+     */
+    private fun pickRandomItem(step: Step, list: AccessibilityNodeInfo?, recent: Collection<String>): RandomPick? {
+        val template = randomTemplate(step, list)
+        val kind = template?.let(::itemKind) ?: recordedKind(step) ?: return null
+        val own = template?.let(::boundsOf)
+        val scopes = if (list != null) listOf(list) else rootsFor(step.pkg)
+        val found = scopes.flatMap { scope ->
+            collect(scope) { n ->
+                fitsKind(n, kind) && showsEnough(n, kind) && (own == null || sharedPart(boundsOf(n), own) < SAME_ITEM_OVERLAP)
+            }
+        }
+        // A card and the frame of about the same size inside it are one item: the one closest in size to the kind stays.
+        val sizeGap = { n: AccessibilityNodeInfo -> boundsOf(n).let { abs(it.width() - kind.width) + abs(it.height() - kind.height) } }
+        var items = mutableListOf<AccessibilityNodeInfo>()
+        for (n in found.sortedBy(sizeGap)) {
+            val b = boundsOf(n)
+            if (items.none { sharedPart(boundsOf(it), b) >= SAME_ITEM_OVERLAP }) items.add(n)
+        }
+        // Items of a list sit at the same depth in it; an element of the same size deeper inside an item is something else.
+        if (template != null && list != null) {
+            val depth = depthIn(template, list)
+            items.filter { depthIn(it, list) == depth }.takeIf { it.isNotEmpty() }?.let { items = it.toMutableList() }
+        }
+        // Another search result is another site, so only links to other sites are picked when any show.
+        if (step.link.isNotEmpty()) {
+            items.filter { n ->
+                linkHostOf(runCatching { linkOf(n) }.getOrDefault("")).let { it.isNotEmpty() && it != step.linkHost }
+            }.takeIf { it.isNotEmpty() }?.let { items = it.toMutableList() }
+        }
+        val others = items.filterNot { isRecordedItem(it, step) }
+        val pool = when {
+            others.isNotEmpty() -> others
+            // Every item shows the recorded words: they belong to a button each item has ("Add to cart"), not to the
+            // item that was tapped, so they can't tell it apart.
+            items.size >= 2 -> items
+            else -> return null
+        }
+        val named = pool.map { it to itemName(it) }
+        val fresh = named.filter { it.second.isEmpty() || it.second !in recent }
+        val (node, name) = fresh.ifEmpty { named }.random()
+        val (relX, relY) = tapFractions(step, own)
+        return RandomPick(node, relX, relY, name)
+    }
+
     private fun mentionsSearch(value: String?) = value?.contains("search", ignoreCase = true) == true
 
     /** A search bar near the top of the screen. A "Search" tab in the bottom navigation is a normal tap. */
@@ -3910,6 +4099,11 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                 later(pollMs()) { click(step, deadline, wentHome = true, triedAutoEnter = triedAutoEnter, autoScrolls = autoScrolls) }
                 return
             }
+            // A tap set to pick a random item works on whatever the list shows now, not on the recorded item.
+            if (step.random) {
+                clickRandom(step, deadline)
+                return
+            }
             if (step.created.isNotEmpty() && step.edge.isNotEmpty() && !jumped) {
                 val appShowing = rootsFor(step.pkg).isNotEmpty()
                 val list = if (appShowing && now() - stepStartedAt > 500) seekList(step) else null
@@ -4023,6 +4217,62 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
                     tap(fallbackPoint.x, fallbackPoint.y, long, step.holdMs) { ok ->
                         advance(ok && (!step.hasIdentity || step.hasTapPoint))
                     }
+                }
+            }
+        }
+
+        /**
+         * Taps a random item of the same kind as the recorded one, in the list the recorded scrolls brought to the same
+         * depth as while recording. A list still loading gets a moment; if no other item like it shows up, the recorded
+         * item is tapped the usual way instead.
+         */
+        private fun clickRandom(step: Step, deadline: Long) {
+            val key = "${macro.id}#$index"
+            val pick = if (isAppUiReady(step.pkg)) pickRandomItem(step, seekList(step), recentPicks[key].orEmpty()) else null
+            if (pick == null) {
+                if (now() - stepStartedAt < paced(RANDOM_LOOK_MS, 1500L)) {
+                    later(pollMs()) { clickRandom(step, deadline) }
+                } else {
+                    toast("Step ${index + 1}: no other item like it was showing, so the recorded one was tapped.")
+                    click(step.copy(random = false), deadline, wentHome = true)
+                }
+                return
+            }
+            val long = step.type == StepType.LONG_CLICK
+            whenSettled(pick.node, boundsOf(pick.node), 0) { present ->
+                if (!present) {
+                    // The list moved on while settling: pick again from what it shows now.
+                    if (regrabs < MAX_REGRABS) {
+                        regrabs++
+                        clickRandom(step, deadline)
+                    } else {
+                        click(step.copy(random = false), deadline, wentHome = true)
+                    }
+                    return@whenSettled
+                }
+                if (pick.name.isNotEmpty()) {
+                    val recent = recentPicks.getOrPut(key) { ArrayDeque() }
+                    recent.remove(pick.name)
+                    recent.addLast(pick.name)
+                    while (recent.size > RANDOM_RECENT_PICKS) recent.removeFirst()
+                }
+                val point = pointOn(pick.node, pick.relX, pick.relY)?.let { safePoint(pick.node, it) }
+                tapSignature = screenSignature(step.pkg)
+                lastTapGesture = point != null
+                val confirm = { confirmTap(step, pick.node, long, now() + TAP_REACTION_MS, retried = false) }
+                when {
+                    point != null -> {
+                        bar.showTapIndicator(point.x, point.y, R.color.primary)
+                        tap(point.x, point.y, long, step.holdMs) { ok ->
+                            if (!ok) {
+                                lastTapGesture = false
+                                performClickAction(pick.node, long)
+                            }
+                            confirm()
+                        }
+                    }
+                    performClickAction(pick.node, long) -> confirm()
+                    else -> advance(false)
                 }
             }
         }
@@ -4183,7 +4433,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
         private fun scrollIsOnlyToFind(scroll: Step): Boolean {
             val target = macro.steps.drop(index + 1)
                 .firstOrNull { it.type != StepType.SCROLL && it.type != StepType.WAIT } ?: return false
-            return (target.type == StepType.CLICK || target.type == StepType.LONG_CLICK) &&
+            // A tap on a random item picks from wherever the list is, so the scrolls take it as deep as the recording.
+            return target.isTap && !target.random &&
                 target.hasIdentity && target.pkg == scroll.pkg && !isSearchStep(target)
         }
 
@@ -4462,7 +4713,8 @@ private val COPY_NAME = Regex("(?i)\\b(clone|cloned|dual|parallel|twin|second|wo
             val next = macro.steps.drop(index + 1).firstOrNull { it.type != StepType.WAIT } ?: return false
             return when (next.type) {
                 StepType.SET_TEXT -> next.input.isNotEmpty() && findEditable(next) == null
-                StepType.CLICK, StepType.LONG_CLICK ->
+                // A tap on a random item doesn't need the recorded item to show up.
+                StepType.CLICK, StepType.LONG_CLICK -> !next.random &&
                     next.hasIdentity && next.link.isEmpty() && !isSearchStep(next) && findTarget(next, strict = true) == null
                 else -> false
             }
