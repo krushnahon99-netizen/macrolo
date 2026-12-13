@@ -7,7 +7,7 @@ on:
       - 'v0/**'
     paths:
       - 'android/**'
-      - '!android/release/Replay.apk'
+      - '!android/release/**'
       - '.github/workflows/build-apk.yml'
   pull_request:
     paths:
@@ -45,6 +45,13 @@ jobs:
         run: |
           mkdir -p android/release
           cp android/app/build/outputs/apk/release/app-release.apk android/release/Replay.apk
+          gradle_file=android/app/build.gradle.kts
+          version_name=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' "$gradle_file")
+          version_code=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+).*/\1/p' "$gradle_file")
+          min_sdk=$(sed -nE 's/^[[:space:]]*minSdk = ([0-9]+).*/\1/p' "$gradle_file")
+          printf '{\n  "versionName": "%s",\n  "versionCode": %s,\n  "minSdk": %s\n}\n' \
+            "$version_name" "$version_code" "$min_sdk" > android/release/version.json
+          cat android/release/version.json
 
       - name: Upload Replay.apk artifact
         uses: actions/upload-artifact@v4
@@ -58,8 +65,8 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet android/release/Replay.apk; then
-            git add android/release/Replay.apk
+          git add android/release/Replay.apk android/release/version.json
+          if ! git diff --cached --quiet; then
             git commit -m "Update Replay.apk [skip ci]"
             git push
           fi
